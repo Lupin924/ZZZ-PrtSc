@@ -12,6 +12,8 @@ from typing import Callable, Optional, List, Tuple
 
 from PIL import Image
 
+from .log_manager import log_error, log_warning, log_info
+
 
 class POINT(ctypes.Structure):
     _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
@@ -131,8 +133,7 @@ class Win32TrayManager:
         self._tooltip: str = ""
         self._ready_event = threading.Event()
         self._on_double_click: Optional[Callable] = None
-        # 使用 WinDLL 加载 DLL（Windows API 使用 stdcall 调用约定）
-        # 创建完全独立的实例，避免与其他模块的 argtypes 设置冲突
+        self._icon_image: Optional[Image.Image] = None
         self.user32 = ctypes.WinDLL('user32.dll')
         self.kernel32 = ctypes.WinDLL('kernel32.dll')
         self.shell32 = ctypes.WinDLL('shell32.dll')
@@ -143,6 +144,7 @@ class Win32TrayManager:
               on_double_click: Optional[Callable] = None) -> bool:
         self._tooltip = tooltip[:127]
         self._on_double_click = on_double_click
+        self._icon_image = icon_image
 
         self._menu_items = []
         for i, (text, callback) in enumerate(menu_items):
@@ -161,7 +163,7 @@ class Win32TrayManager:
 
         hicon = self._image_to_hicon(icon_image)
         if not hicon:
-            print("图标转换失败")
+            log_error("tray", "图标转换失败")
             return
 
         nid = NOTIFYICONDATAW()
@@ -176,7 +178,7 @@ class Win32TrayManager:
                 self.user32.DestroyIcon(self._hicon)
             self._hicon = hicon
         else:
-            print(f"更新图标失败，错误码: {self.kernel32.GetLastError()}")
+            log_error("tray", f"更新图标失败，错误码: {self.kernel32.GetLastError()}")
             self.user32.DestroyIcon(hicon)
 
     def _image_to_hicon(self, image: Image.Image) -> int:
@@ -212,27 +214,62 @@ class Win32TrayManager:
                     ('hbmColor', ctypes.c_void_p),
                 ]
 
-            bmi = BITMAPINFOHEADER()
-            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-            bmi.biWidth = width
-            bmi.biHeight = -height
-            bmi.biPlanes = 1
-            bmi.biBitCount = 32
-            bmi.biCompression = 0
-
             hdc = self.user32.GetDC(None)
-            hbitmap = self.gdi32.CreateDIBSection(
-                hdc, ctypes.byref(bmi), 0, ctypes.c_void_p(), None, 0
+
+            bmi_color = BITMAPINFOHEADER()
+            bmi_color.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi_color.biWidth = width
+            bmi_color.biHeight = -height
+            bmi_color.biPlanes = 1
+            bmi_color.biBitCount = 32
+            bmi_color.biCompression = 0
+
+            hbm_color = self.gdi32.CreateDIBSection(
+                hdc, ctypes.byref(bmi_color), 0, ctypes.c_void_p(), None, 0
             )
             
-            if not hbitmap:
+            if not hbm_color:
                 self.user32.ReleaseDC(None, hdc)
                 return None
 
             hdc_mem = self.gdi32.CreateCompatibleDC(hdc)
-            old_bitmap = self.gdi32.SelectObject(hdc_mem, hbitmap)
+            old_bitmap = self.gdi32.SelectObject(hdc_mem, hbm_color)
+            self.gdi32.SetDIBits(hdc, hbm_color, 0, height, pixels, ctypes.byref(bmi_color), 0)
+            self.gdi32.SelectObject(hdc_mem, old_bitmap)
+            self.gdi32.DeleteDC(hdc_mem)
 
-            self.gdi32.SetDIBits(hdc, hbitmap, 0, height, pixels, ctypes.byref(bmi), 0)
+            bmi_mask = BITMAPINFOHEADER()
+            bmi_mask.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi_mask.biWidth = width
+            bmi_mask.biHeight = -height
+            bmi_mask.biPlanes = 1
+            bmi_mask.biBitCount = 1
+            bmi_mask.biCompression = 0
+
+            mask_data = bytearray()
+            for y in range(height):
+                row_start = y * width * 4
+                for x in range(0, width, 8):
+                    byte = 0
+                    for bit in range(8):
+                        if x + bit < width:
+                            alpha = pixels[row_start + (x + bit) * 4 + 3]
+                            if alpha > 128:
+                                byte |= (1 << (7 - bit))
+                    mask_data.append(byte)
+
+            hbm_mask = self.gdi32.CreateDIBSection(
+                hdc, ctypes.byref(bmi_mask), 0, ctypes.c_void_p(), None, 0
+            )
+            
+            if not hbm_mask:
+                self.gdi32.DeleteObject(hbm_color)
+                self.user32.ReleaseDC(None, hdc)
+                return None
+
+            hdc_mem = self.gdi32.CreateCompatibleDC(hdc)
+            old_bitmap = self.gdi32.SelectObject(hdc_mem, hbm_mask)
+            self.gdi32.SetDIBits(hdc, hbm_mask, 0, height, bytes(mask_data), ctypes.byref(bmi_mask), 0)
             self.gdi32.SelectObject(hdc_mem, old_bitmap)
             self.gdi32.DeleteDC(hdc_mem)
 
@@ -240,19 +277,19 @@ class Win32TrayManager:
             icon_info.fIcon = True
             icon_info.xHotspot = 0
             icon_info.yHotspot = 0
-            icon_info.hbmMask = hbitmap
-            icon_info.hbmColor = hbitmap
+            icon_info.hbmMask = hbm_mask
+            icon_info.hbmColor = hbm_color
 
             hicon = self.user32.CreateIconIndirect(ctypes.byref(icon_info))
-            self.gdi32.DeleteObject(hbitmap)
+            
+            self.gdi32.DeleteObject(hbm_color)
+            self.gdi32.DeleteObject(hbm_mask)
             self.user32.ReleaseDC(None, hdc)
 
             return hicon
 
         except Exception as e:
-            print(f"图像转换失败: {e}")
-            import traceback
-            traceback.print_exc()
+            log_error("tray", "图像转换失败", e)
             return None
 
     def update_tooltip(self, tooltip: str):
@@ -283,8 +320,8 @@ class Win32TrayManager:
                 if self._on_double_click:
                     try:
                         self._on_double_click()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_error("tray", "托盘双击回调异常", e)
             return 0
         elif msg == WM_COMMAND:
             menu_id = ctypes.c_longlong(wparam).value & 0xFFFF
@@ -292,8 +329,8 @@ class Win32TrayManager:
                 if item.item_id == menu_id and item.callback:
                     try:
                         item.callback()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_error("tray", f"托盘菜单项 {item.label!r} 回调异常", e)
                     break
             return 0
         elif msg == WM_CLOSE:
@@ -356,7 +393,7 @@ class Win32TrayManager:
         wnd_class.hIconSm = None
 
         if not self.user32.RegisterClassExW(ctypes.byref(wnd_class)):
-            print(f"窗口类注册失败: {self.kernel32.GetLastError()}")
+            log_error("tray", f"窗口类注册失败: {self.kernel32.GetLastError()}")
             return
 
         self._hwnd = self.user32.CreateWindowExW(
@@ -364,11 +401,11 @@ class Win32TrayManager:
             None, None, h_instance, None)
 
         if not self._hwnd:
-            print(f"窗口创建失败: {self.kernel32.GetLastError()}")
+            log_error("tray", f"窗口创建失败: {self.kernel32.GetLastError()}")
             return
 
         if not self._add_icon():
-            print("托盘图标添加失败")
+            log_error("tray", "托盘图标添加失败")
             return
 
         self._ready_event.set()
@@ -376,11 +413,15 @@ class Win32TrayManager:
         msg = MSG()
         msg_ptr = ctypes.cast(ctypes.byref(msg), LP_MSG)
         while not self._stop_event.is_set():
-            ret = self.user32.GetMessageW(msg_ptr, None, 0, 0)
-            if ret == 0 or ret == -1:
+            ret = self.user32.PeekMessageW(msg_ptr, None, 0, 0, 1)
+            if ret == -1:
                 break
-            self.user32.TranslateMessage(msg_ptr)
-            self.user32.DispatchMessageW(msg_ptr)
+            if ret != 0:
+                self.user32.TranslateMessage(msg_ptr)
+                self.user32.DispatchMessageW(msg_ptr)
+            else:
+                import time
+                time.sleep(0.01)
 
         self._cleanup()
         if self._hwnd:
@@ -388,10 +429,13 @@ class Win32TrayManager:
             self._hwnd = None
 
     def _add_icon(self) -> bool:
-        self._hicon = _create_simple_icon()
+        if self._icon_image:
+            self._hicon = self._image_to_hicon(self._icon_image)
+        else:
+            self._hicon = _create_simple_icon()
 
         if not self._hicon:
-            print("图标加载失败")
+            log_error("tray", "图标加载失败")
             return False
 
         nid = NOTIFYICONDATAW()

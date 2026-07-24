@@ -18,6 +18,8 @@ from typing import Callable, Optional
 import win32clipboard
 from PIL import Image
 
+from .log_manager import log_error, log_warning, log_info
+
 
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
@@ -120,7 +122,8 @@ class BitBltScreenshot:
 
         try:
             return Image.frombytes('RGB', (self._screen_width, self._screen_height), bytes(self._pixel_buffer), 'raw', 'BGR', self._row_size)
-        except Exception:
+        except Exception as e:
+            log_error("screenshot", "像素缓冲转换为 PIL Image 失败", e)
             return None
 
     def get_screen_size(self):
@@ -171,8 +174,10 @@ class ScreenshotCapture:
                 screenshot = self._blt.capture()
 
                 if screenshot is None:
-                    print("截图失败：capture() 返回 None")
+                    log_error("screenshot", "截图失败：capture() 返回 None")
                     return False
+
+                log_info("screenshot", f"截图成功，分辨率: {screenshot.size[0]}x{screenshot.size[1]}")
 
                 output = BytesIO()
                 screenshot.save(output, format='BMP')
@@ -184,15 +189,14 @@ class ScreenshotCapture:
                     win32clipboard.EmptyClipboard()
                     win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
                     win32clipboard.CloseClipboard()
+                    log_info("screenshot", "截图已成功复制到剪贴板")
                     return True
                 except Exception as e:
-                    print(f"剪贴板操作失败: {e}")
+                    log_error("screenshot", "剪贴板操作失败", e)
                     return False
 
             except Exception as e:
-                print(f"截图失败: {e}")
-                import traceback
-                traceback.print_exc()
+                log_error("screenshot", "截图失败", e)
                 return False
 
     def get_max_fps(self) -> int:
@@ -273,6 +277,8 @@ class ScreenshotCapture:
                     time.sleep(sleep_time)
 
         self._is_bursting = False
+        
+        log_info("screenshot", f"连拍完成, 捕获 {len(cache)} 帧, 目标 {total} 帧")
 
         if len(cache) > 0:
             actual_cache = cache
@@ -305,7 +311,9 @@ class ScreenshotCapture:
                 if on_write_progress:
                     on_write_progress(saved, len(cache))
             except Exception as e:
-                print(f"保存截图失败: {e}")
+                log_error("screenshot", "保存截图失败", e)
+        
+        log_info("screenshot", f"连拍保存完成, 成功保存 {saved} 张图片到 {save_folder}")
         
         if on_complete:
             on_complete(saved)

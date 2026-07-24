@@ -14,6 +14,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .log_manager import log_error, log_warning, log_info
+
 
 class SettingsManager:
     """设置管理器 - 优化版本，使用 __slots__ 减少内存占用"""
@@ -79,7 +81,7 @@ class SettingsManager:
                 with open(self._settings_file, "r", encoding="utf-8") as f:
                     return json.load(f)
         except (json.JSONDecodeError, IOError) as e:
-            print(f"加载设置失败: {e}")
+            log_error("settings", "加载设置失败", e)
         return {}
 
     def load(self) -> dict[str, Any]:
@@ -107,7 +109,7 @@ class SettingsManager:
             self._cache_valid = False
             return True
         except (IOError, OSError) as e:
-            print(f"保存设置失败: {e}")
+            log_error("settings", "保存设置失败", e)
             return False
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -242,7 +244,7 @@ class SettingsDialog:
             from CTkMessagebox import CTkMessagebox
             CTkMessagebox(title="错误", message=message, icon="warning")
         except ImportError:
-            print(f"错误：{message}")
+            log_error("settings", f"错误：{message}")
 
     def _on_ok(self):
         ctk = self._ctk

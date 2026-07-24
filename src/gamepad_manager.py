@@ -14,6 +14,9 @@ import time
 from ctypes import wintypes
 from typing import Optional
 
+from .hotkey_manager import Heartbeat
+from .log_manager import log_error, log_warning, log_info
+
 # ─── winmm API ───────────────────────────────────────────────
 _winmm = ctypes.windll.winmm
 
@@ -240,11 +243,13 @@ class GamepadManager:
             )
             self._monitor_thread.start()
             self.is_running = True
+            
+            log_info("gamepad", f"手柄管理器启动, API: {self._api}, 设备ID: {self._dev_id}, 连接状态: {self._connected}")
 
             return True
 
         except Exception as e:
-            print(f"手柄启动失败: {e}")
+            log_error("gamepad", "手柄启动失败", e)
             return False
 
     def stop(self) -> None:
@@ -315,7 +320,7 @@ class GamepadManager:
                 return True
 
         except Exception as e:
-            print(f"手柄单次检测异常: {e}")
+            log_error("gamepad", "手柄单次检测异常", e)
 
         return False
 
@@ -324,27 +329,51 @@ class GamepadManager:
         return [False] * len(self._XINPUT_BUTTON_BITS)
 
     def _monitor_loop(self) -> None:
-        """监控循环 - 检测手柄连接状态和截图按钮"""
+        """监控循环 - 检测手柄连接状态和截图按钮
+
+        性能优化：自适应轮询间隔
+        - 有按键活动 → 短间隔 (50ms)，保证响应
+        - 长时间无活动 → 长间隔 (200ms)，降低 CPU 占用和 GIL 竞争
+        - 无手柄连接 → 持续长间隔 (500ms)，几乎无 CPU 开销
+        """
         check_count = 0
-        check_interval = 50
+        connection_check_interval = 400  # 约 20秒 检查一次连接状态（降低频率）
+        idle_streak = 0
 
         while not self._stop_event.is_set():
             try:
                 if self._connected:
-                    self._check_buttons()
+                    had_change = self._check_buttons()
+                    if had_change:
+                        Heartbeat.touch()
+                        idle_streak = 0
+                    else:
+                        idle_streak += 1
+
                     check_count += 1
-                    if check_count >= check_interval:
+                    if check_count >= connection_check_interval:
                         check_count = 0
                         if not self._is_controller_still_connected():
                             self._handle_disconnect()
 
-                self._stop_event.wait(timeout=0.02)
+                    # 自适应轮询间隔：活跃时短，空闲时长
+                    if idle_streak < 20:
+                        poll_interval = 0.05
+                    elif idle_streak < 200:
+                        poll_interval = 0.1
+                    else:
+                        poll_interval = 0.2
+                else:
+                    poll_interval = 0.5
+
+                self._stop_event.wait(timeout=poll_interval)
 
             except Exception as e:
-                print(f"手柄监控循环异常: {e}")
+                log_error("gamepad", "手柄监控循环异常", e)
                 self._connected = False
                 self._notify_status_change()
                 time.sleep(0.5)
+                idle_streak = 0
 
     def _handle_disconnect(self):
         """处理手柄断开连接"""
@@ -354,6 +383,7 @@ class GamepadManager:
         self._api = None
         self._last_button_states = []
         self._share_button_indices = [8]  # DirectInput: 8=Share/Create/Capture
+        log_info("gamepad", "手柄已断开连接")
         self._notify_status_change()
 
     def _notify_status_change(self):
@@ -361,8 +391,8 @@ class GamepadManager:
         if self._on_status_change:
             try:
                 self._on_status_change()
-            except Exception:
-                pass
+            except Exception as e:
+                log_error("gamepad", "手柄状态变化回调异常", e)
 
     def _is_controller_still_connected(self) -> bool:
         """检查手柄是否仍然连接"""
@@ -373,45 +403,55 @@ class GamepadManager:
             elif self._api == 'winmm':
                 ctrls = _detect_controllers_winmm()
                 return any(c['id'] == self._dev_id for c in ctrls)
-        except Exception:
-            pass
+        except Exception as e:
+            log_warning("gamepad", f"检测手柄连接状态异常 (API={self._api})", e)
         return False
 
     def _check_buttons(self):
-        """检查按钮状态"""
+        """检查按钮状态，返回是否有按键变化"""
         try:
             button_bitmask = 0
+            had_change = False
 
             if self._api == 'xinput':
                 button_bitmask = _poll_buttons_xinput(self._dev_id)
-                self._check_xinput_buttons(button_bitmask)
+                had_change = self._check_xinput_buttons(button_bitmask)
             elif self._api == 'winmm':
                 button_bitmask = _poll_buttons_winmm(self._dev_id)
-                self._check_winmm_buttons(button_bitmask)
+                had_change = self._check_winmm_buttons(button_bitmask)
+
+            return had_change
 
         except Exception as e:
-            print(f"检查手柄按钮时出错: {e}")
+            log_error("gamepad", "检查手柄按钮时出错", e)
+            return False
 
     def _check_winmm_buttons(self, button_bitmask: int):
-        """检测 winmm 手柄的按钮变化"""
+        """检测 winmm 手柄的按钮变化，返回是否有按键变化"""
         num_buttons = len(self._last_button_states)
+        had_change = False
         for i in range(num_buttons):
             current_state = bool(button_bitmask & (1 << i))
             if current_state != self._last_button_states[i]:
                 self._last_button_states[i] = current_state
+                had_change = True
                 if current_state and i in self._share_button_indices:
                     self._emit_screenshot()
+        return had_change
 
     def _check_xinput_buttons(self, button_bitmask: int):
-        """检测 XInput 手柄的按钮变化"""
+        """检测 XInput 手柄的按钮变化，返回是否有按键变化"""
+        had_change = False
         for i, bit in enumerate(self._XINPUT_BUTTON_BITS):
             if i >= len(self._last_button_states):
                 break
             current_state = bool(button_bitmask & bit)
             if current_state != self._last_button_states[i]:
                 self._last_button_states[i] = current_state
+                had_change = True
                 if current_state and i in self._share_button_indices:
                     self._emit_screenshot()
+        return had_change
 
     def _emit_screenshot(self) -> None:
         """触发截图"""

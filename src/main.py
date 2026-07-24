@@ -24,32 +24,38 @@ from .settings_manager import SettingsManager, SettingsDialog
 from .gamepad_manager import GamepadManager
 from .tray_manager import Win32TrayManager
 from .instant_replay import InstantReplay
+from .log_manager import get_logger, get_log_dir, log_error, log_warning, log_info
 
 
 class SignalBridge:
     def __init__(self):
         self.screenshot_callbacks = []
         self.exit_callbacks = []
+        log_info("signal", "SignalBridge 初始化完成")
 
     def connect_screenshot(self, callback):
         self.screenshot_callbacks.append(callback)
+        log_info("signal", f"注册截图回调，当前回调数量: {len(self.screenshot_callbacks)}")
 
     def connect_exit(self, callback):
         self.exit_callbacks.append(callback)
+        log_info("signal", f"注册退出回调，当前回调数量: {len(self.exit_callbacks)}")
 
     def emit_screenshot(self):
+        log_info("signal", f"触发截图信号，回调数量: {len(self.screenshot_callbacks)}")
         for callback in self.screenshot_callbacks:
             try:
                 callback()
             except Exception as e:
-                print(f"执行截图回调失败: {e}")
+                log_error("signal", "执行截图回调失败", e)
 
     def emit_exit(self):
+        log_info("signal", f"触发退出信号，回调数量: {len(self.exit_callbacks)}")
         for callback in self.exit_callbacks:
             try:
                 callback()
             except Exception as e:
-                print(f"执行退出回调失败: {e}")
+                log_error("signal", "执行退出回调失败", e)
 
 
 class MainWindow:
@@ -63,15 +69,21 @@ class MainWindow:
         self.screenshot_capture = ScreenshotCapture()
         self.gamepad_manager = None
         self.instant_replay = None
-        self.is_running = True
+        self.logger = get_logger()
+        self.is_running = False
         self.is_burst_mode = False
         self.is_replay_mode = False
+        
+        log_info("app", "ZZZ PrtSc 应用启动")
         self.root = ctk.CTk()
         self._tray = None
         self._main_frame = None
         self._tooltip_frame = None
         self._tooltip_label = None
         self._notification_window = None
+
+        self._screenshot_in_progress = False
+        self._busy_warning_job = None
 
         self.burst_duration = self.settings.get("burst_duration", 3)
         self.burst_fps = self.settings.get("burst_fps", 3)
@@ -87,6 +99,11 @@ class MainWindow:
             str(Path.home() / "Pictures" / "Screenshots" / "Replay")
         )
 
+        self.screenshot_folder = self.settings.get(
+            "screenshot_folder",
+            str(Path.home() / "Pictures" / "Screenshots")
+        )
+
         self._init_ui()
         self._init_tray()
         self._init_hotkey()
@@ -95,6 +112,8 @@ class MainWindow:
         self._start_capture()
 
         self._init_gamepad_async()
+        
+        log_info("app", "ZZZ PrtSc 主窗口初始化完成")
 
     def _init_ui(self):
         self.root.title("ZZZ PrtSc - 绝区零截图工具")
@@ -106,8 +125,11 @@ class MainWindow:
             icon_path = self._get_resource_path("app_icon.ico")
             if icon_path.exists():
                 self.root.iconbitmap(str(icon_path))
-        except Exception:
-            pass
+                log_info("ui", f"应用图标加载成功: {icon_path}")
+            else:
+                log_warning("ui", f"应用图标不存在, 跳过加载: {icon_path}")
+        except Exception as e:
+            log_warning("ui", "加载应用图标失败", e)
 
         self._main_frame = ctk.CTkFrame(self.root, fg_color="#ffffff", corner_radius=12, border_width=1, border_color="#e8e8e8")
         self._main_frame.pack(fill=ctk.BOTH, expand=True, padx=18, pady=18)
@@ -142,6 +164,23 @@ class MainWindow:
         )
         folder_btn.pack(side=ctk.RIGHT, padx=(5, 0))
         self._add_button_tooltip(folder_btn, "打开目录")
+
+        logs_btn = ctk.CTkButton(
+            right_btn_frame,
+            text="📝",
+            command=self._open_log_folder,
+            width=36,
+            height=34,
+            corner_radius=4,
+            fg_color="#f0f0f0",
+            text_color="#666666",
+            hover_color="#e0e0e0",
+            font=("Microsoft YaHei", 16),
+            border_width=1,
+            border_color="#e0e0e0"
+        )
+        logs_btn.pack(side=ctk.RIGHT, padx=(5, 0))
+        self._add_button_tooltip(logs_btn, "打开日志")
 
         self.refresh_gamepad_btn = ctk.CTkButton(
             right_btn_frame,
@@ -294,6 +333,10 @@ class MainWindow:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.protocol("WM_ICONIFY", self._on_minimize)
 
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
     def _init_tray(self):
         icon_image = self._create_default_icon()
         tooltip = "ZZZ PrtSc - 绝区零截图工具"
@@ -313,7 +356,7 @@ class MainWindow:
             on_double_click=self._show_main_window
         )
         if not success:
-            print("托盘图标初始化失败")
+            log_warning("tray", "托盘图标初始化失败")
 
     def _update_tray(self):
         if not self._tray:
@@ -444,7 +487,7 @@ class MainWindow:
                 else:
                     self.root.after(0, lambda: self.gamepad_status_label.configure(text="🎮 未检测到手柄"))
             except Exception as e:
-                print(f"初始化手柄管理器失败: {e}")
+                log_error("gamepad", "初始化手柄管理器失败", e)
                 self.root.after(0, lambda: self.gamepad_status_label.configure(text="🎮 手柄初始化失败"))
 
         thread = threading.Thread(target=gamepad_init_thread, daemon=True)
@@ -587,16 +630,20 @@ class MainWindow:
             return
         
         if self.is_replay_mode:
-            self._toggle_replay_mode()
+            self.is_replay_mode = False
+            self.instant_replay.stop()
 
         self.is_burst_mode = not self.is_burst_mode
         self.settings.save({"burst_mode_enabled": self.is_burst_mode})
+        
+        log_info("burst", f"连拍模式切换: {'开启' if self.is_burst_mode else '关闭'}")
         
         if self.is_burst_mode:
             max_count = self.settings.get("max_burst_count", 30)
             self.screenshot_capture.prepare_for_burst(max_count)
         
         self._update_ui_for_burst_mode()
+        self._update_ui_for_replay_mode()
 
     def _toggle_replay_mode(self):
         if not self.is_running:
@@ -605,10 +652,11 @@ class MainWindow:
         if self.is_burst_mode:
             self.is_burst_mode = False
             self.settings.save({"burst_mode_enabled": False})
-            self._update_ui_for_burst_mode()
 
         self.is_replay_mode = not self.is_replay_mode
         self.settings.save({"replay_mode_enabled": self.is_replay_mode})
+
+        log_info("replay", f"即时回放模式切换: {'开启' if self.is_replay_mode else '关闭'}")
         
         if self.is_replay_mode:
             self.instant_replay.set_config(
@@ -620,6 +668,7 @@ class MainWindow:
         else:
             self.instant_replay.stop()
         
+        self._update_ui_for_burst_mode()
         self._update_ui_for_replay_mode()
 
     def _update_ui_for_replay_mode(self):
@@ -666,21 +715,22 @@ class MainWindow:
             self._stop_capture()
 
     def _start_capture(self):
-        print("尝试启动热键管理器...")
+        log_info("hotkey", "尝试启动热键管理器")
         if not self.hotkey_manager:
-            print("错误：热键管理器未初始化")
+            log_error("hotkey", "热键管理器未初始化")
             CTkMessagebox(title="错误", message="无法注册热键，请检查权限", icon="warning")
             return
         
-        print("热键管理器已初始化，尝试启动...")
+        log_info("hotkey", "热键管理器已初始化，尝试启动")
         success = self.hotkey_manager.start()
-        print(f"热键启动结果: {success}")
+        log_info("hotkey", f"热键启动结果: {success}")
         
         if not success:
             CTkMessagebox(title="错误", message="无法注册热键，请检查权限", icon="warning")
             return
 
         self.is_running = True
+        log_info("app", "应用进入运行状态")
         self.toggle_button.configure(text="停止", fg_color="#E53935", hover_color="#C62828")
 
         if self.is_burst_mode:
@@ -691,16 +741,11 @@ class MainWindow:
             )
         else:
             self.status_label.configure(text="状态：运行中", text_color="#4CAF50")
-            self.burst_button.configure(
-                text="连拍模式",
-                fg_color="#666666",
-                hover_color="#555555",
-                text_color="#ffffff",
-                state=ctk.NORMAL
-            )
 
         self.settings.save({"enabled": True})
         self._update_tray()
+        self._update_ui_for_burst_mode()
+        self._update_ui_for_replay_mode()
 
     def _stop_capture(self):
         if self.hotkey_manager:
@@ -710,6 +755,7 @@ class MainWindow:
             self.instant_replay.stop()
 
         self.is_running = False
+        log_info("app", "应用进入停止状态")
         self.toggle_button.configure(text="开启", fg_color="#2196F3", hover_color="#1976D2")
         self.status_label.configure(text="状态：已停止", text_color="#999")
 
@@ -717,9 +763,11 @@ class MainWindow:
         if self.is_burst_mode:
             self.is_burst_mode = False
             save_updates["burst_mode_enabled"] = False
+            log_info("burst", "停止时同步关闭连拍模式")
         if self.is_replay_mode:
             self.is_replay_mode = False
             save_updates["replay_mode_enabled"] = False
+            log_info("replay", "停止时同步关闭即时回放模式")
         self.settings.save(save_updates)
         self._update_ui_for_burst_mode()
         self._update_ui_for_replay_mode()
@@ -732,12 +780,22 @@ class MainWindow:
 
     def _do_screenshot(self):
         try:
+            if self._screenshot_in_progress:
+                self._show_busy_warning()
+                return
+
+            mode_name = "即时回放" if self.is_replay_mode else ("连拍" if self.is_burst_mode else "普通截图")
+            log_info("screenshot", f"用户触发截图任务，当前模式: {mode_name}")
+
             if self.is_replay_mode:
+                self._screenshot_in_progress = True
                 self._save_replay()
             elif self.is_burst_mode:
                 if self.screenshot_capture.is_bursting():
+                    self._show_busy_warning()
                     return
 
+                self._screenshot_in_progress = True
                 total = self.burst_duration * self.burst_fps
 
                 def on_progress(current, total_count):
@@ -761,6 +819,7 @@ class MainWindow:
                     ))
 
                 def on_complete(count):
+                    self._screenshot_in_progress = False
                     self.root.after(0, lambda: self._on_burst_complete(count))
 
                 max_count = self.settings.get("max_burst_count", 30)
@@ -776,42 +835,79 @@ class MainWindow:
                     on_write_progress
                 )
             else:
+                self._screenshot_in_progress = True
                 success = self.screenshot_capture.capture_primary_screen()
+                self._screenshot_in_progress = False
                 if success:
                     self._show_notification("截图成功", "已复制到剪贴板")
+                    log_info("screenshot", "普通截图完成，已复制到剪贴板")
+                else:
+                    log_warning("screenshot", "普通截图执行失败")
         except Exception as e:
-            print(f"截图失败: {e}")
+            self._screenshot_in_progress = False
+            log_error("screenshot", "截图执行异常", e)
 
     def _save_replay(self):
         """保存即时回放视频"""
         if not self.instant_replay or not self.instant_replay.is_recording():
+            log_warning("replay", "用户触发回放保存，但即时回放未在录制状态")
             return
-        
+
+        log_info("replay", "开始保存回放视频")
+
         self.status_label.configure(
             text="状态：正在保存回放视频...",
             text_color="#9C27B0"
         )
-        
+
         def on_progress(current, total):
             self.root.after(0, lambda: self.status_label.configure(
                 text=f"状态：正在编码视频 {current}/{total}",
                 text_color="#9C27B0"
             ))
-        
+
         def save_replay_async():
-            success = self.instant_replay.save_replay(on_progress)
+            try:
+                success = self.instant_replay.save_replay(on_progress)
+            except Exception as e:
+                log_error("replay", "回放保存线程异常", e)
+                self.root.after(0, lambda: self._on_replay_complete(False))
+                return
             self.root.after(0, lambda: self._on_replay_complete(success))
-        
+
         thread = threading.Thread(target=save_replay_async, daemon=True)
         thread.start()
 
     def _on_replay_complete(self, success):
+        self._screenshot_in_progress = False
         if success:
             self.status_label.configure(text="状态：运行中", text_color="#4CAF50")
             self._show_notification("回放保存成功", f"已保存{self.replay_duration}秒视频")
         else:
             self.status_label.configure(text="状态：运行中", text_color="#4CAF50")
             self._show_notification("回放保存失败", "未能保存视频，请检查ffmpeg是否安装")
+
+    def _show_busy_warning(self):
+        """在状态栏显示任务忙警告，不使用弹窗或托盘通知"""
+        if self._busy_warning_job:
+            try:
+                self.root.after_cancel(self._busy_warning_job)
+            except Exception as e:
+                log_warning("ui", "取消闲置警告定时器失败", e)
+
+        original_text = self.status_label.cget("text")
+        original_color = self.status_label.cget("text_color")
+
+        self.status_label.configure(
+            text="⚠ 前次任务尚在运行中，请等待完成",
+            text_color="#E65100"
+        )
+
+        def restore_status():
+            self._busy_warning_job = None
+            self.status_label.configure(text=original_text, text_color=original_color)
+
+        self._busy_warning_job = self.root.after(2000, restore_status)
 
     def _update_tray_bursting(self):
         if self._tray:
@@ -831,8 +927,8 @@ class MainWindow:
         if self._notification_window is not None:
             try:
                 self._notification_window.destroy()
-            except Exception:
-                pass
+            except Exception as e:
+                log_warning("ui", "销毁旧通知窗口失败", e)
             self._notification_window = None
 
         notification = ctk.CTkToplevel(self.root)
@@ -885,12 +981,25 @@ class MainWindow:
             folder_path = self.burst_save_folder
             folder_label = "连拍"
         else:
-            folder_path = self.burst_save_folder
+            folder_path = self.screenshot_folder
             folder_label = "截图"
         if os.path.exists(folder_path):
             os.startfile(folder_path)
         else:
             self._show_notification("提示", f"{folder_label}目录不存在")
+
+    def _open_log_folder(self):
+        """打开日志目录"""
+        try:
+            log_dir = get_log_dir()
+            if log_dir.exists():
+                os.startfile(str(log_dir))
+            else:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                os.startfile(str(log_dir))
+        except Exception as e:
+            log_error("app", "打开日志目录失败", e)
+            self._show_notification("提示", "无法打开日志目录")
 
     def _on_close(self):
         self.root.withdraw()
@@ -901,16 +1010,48 @@ class MainWindow:
 
     def _quit_app(self):
         def do_quit():
-            if self.hotkey_manager:
-                self.hotkey_manager.stop()
-            if self.gamepad_manager:
-                self.gamepad_manager.stop()
-            if self.instant_replay:
-                self.instant_replay.stop()
-            if self._tray:
-                self._tray.stop()
+            log_info("app", "收到退出请求，开始清理资源")
             try:
+                if self.hotkey_manager:
+                    log_info("app", "停止热键管理器")
+                    self.hotkey_manager.stop()
+            except Exception as e:
+                log_error("app", "停止热键管理器失败", e)
+            try:
+                if self.gamepad_manager:
+                    log_info("app", "停止手柄管理器")
+                    self.gamepad_manager.stop()
+            except Exception as e:
+                log_error("app", "停止手柄管理器失败", e)
+            try:
+                if self.instant_replay:
+                    log_info("app", "停止即时回放模块")
+                    self.instant_replay.stop()
+            except Exception as e:
+                log_error("app", "停止即时回放模块失败", e)
+            try:
+                if self._tray:
+                    log_info("app", "停止托盘管理器")
+                    self._tray.stop()
+            except Exception as e:
+                log_error("app", "停止托盘管理器失败", e)
+            try:
+                log_info("app", "销毁主窗口")
                 self.root.destroy()
+            except Exception as e:
+                log_error("app", "销毁主窗口失败", e)
+
+            # 强制刷盘，保证关闭前的日志完整落地
+            try:
+                from .log_manager import flush_logs
+                flush_logs()
+            except Exception:
+                pass
+
+            log_info("app", "=== ZZZ PrtSc 应用退出 ===")
+            try:
+                from .log_manager import flush_logs
+                flush_logs()
             except Exception:
                 pass
             sys.exit(0)
