@@ -1,0 +1,8 @@
+/target/
+/.cargo/
+/screenshots/
+/build.log
+/zzz_prtsc.log
+/settings.json
+/*.png
+/*.ps1
