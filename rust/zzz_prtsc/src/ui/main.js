@@ -24,10 +24,39 @@
   var lastH = 0;
   var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
 
+  // 窗口高度自适应：必须量「内容自然高度」。
+  // .body 是 flex:1，会被窗口撑满 → body.scrollHeight 恒等于窗口高，
+  // 关闭设置时测不出变矮。所以累加 .body 下「可见子块」的 offsetHeight。
+  function contentHeight() {
+    var tb = document.querySelector(".titlebar");
+    var bodyEl = document.querySelector(".body");
+    if (!bodyEl) return 0;
+    var h = tb ? Math.ceil(tb.getBoundingClientRect().height) : 0;
+    h += 10; // body 上内边距
+    var kids = bodyEl.children;
+    var gap = 8; // .body gap
+    var vis = 0;
+    for (var i = 0; i < kids.length; i++) {
+      var el = kids[i];
+      if (el.hidden) continue;
+      var cs = getComputedStyle(el);
+      if (cs.display === "none") continue;
+      h += Math.ceil(el.getBoundingClientRect().height);
+      vis++;
+    }
+    if (vis > 1) h += gap * (vis - 1);
+    h += 10; // body 下内边距
+    return h;
+  }
+
   function fit() {
     raf(function () {
-      var h = Math.ceil(document.body.getBoundingClientRect().height);
-      if (h > 0 && Math.abs(h - lastH) >= 2) { lastH = h; ipc({ t: "win_h", h: h }); }
+      var h = contentHeight();
+      if (h <= 0) return;
+      if (Math.abs(h - lastH) >= 2) {
+        lastH = h;
+        ipc({ t: "win_h", h: h });
+      }
     });
   }
   function setFill(el) {
@@ -50,18 +79,6 @@
     sel.value = String(vk);
   }
 
-  function buildGamepads(list, mask) {
-    var sel = $("gamepad_btn");
-    if (!gamepadBuilt) {
-      sel.innerHTML = "";
-      (list || []).forEach(function (g) {
-        var o = document.createElement("option");
-        o.value = g.mask; o.textContent = g.name; sel.appendChild(o);
-      });
-      gamepadBuilt = true;
-    }
-    sel.value = String(mask);
-  }
 
   function render(s) {
     S = s;
@@ -78,13 +95,25 @@
     $("runpill").setAttribute("data-on", (isReplay ? replayOn : true) ? "1" : "0");
     $("modeName").textContent = meta.name;
 
-    $("triggerLabel").textContent = isReplay ? (replayOn ? "保存回放" : "开始缓存") : meta.label;
+    // 主按钮只剩图标：文案转为 tooltip / 无障碍标签
+    var actLabel = isReplay ? (replayOn ? "保存回放" : "开始缓存") : meta.label;
+    $("triggerLabel").textContent = actLabel;
+    $("trigger").title = actLabel;
+    $("trigger").setAttribute("aria-label", actLabel);
     $("status").textContent = s.status || "就绪";
     $("cachebar").hidden = !(isReplay && replayOn);
 
     $("btnPin").classList.toggle("on", !!s.pinned);
     $("btnPin").title = s.pinned ? "已钉在桌面（点击取消）" : "钉在桌面";
+    document.body.classList.toggle("pinned", !!s.pinned);
 
+    // 手柄：唯一入口在标题栏图标（#padled），用亮/灰表达连接状态
+    var connected = !!s.padConnected;
+    var led = $("padled");
+    if (led) {
+      led.classList.toggle("on", connected);
+      led.title = connected ? "手柄已连接 · 点击重新检测" : "手柄未连接 · 点击检测";
+    }
     var btns = document.querySelectorAll(".seg-btn");
     for (var i = 0; i < btns.length; i++) btns[i].classList.toggle("on", i === s.mode);
     var act = btns[s.mode], ind = $("segInd");
@@ -95,11 +124,13 @@
     else prog.hidden = true;
 
     var st = s.settings || {};
-    if (document.activeElement !== $("burst_folder")) $("burst_folder").value = st.burst_folder || "";
-    if (document.activeElement !== $("replay_folder")) $("replay_folder").value = st.replay_folder || "";
+    // 保存位置：显示根目录，副行提示自动派生子目录
+    var rootText = st.save_root || "";
+    $("saveRootText").textContent = rootText || "选择文件夹…";
+    $("saveRootText").title = rootText;
     buildHotkeys(s.hotkeys, st.hotkey_vk);
-    buildGamepads(s.gamepads, st.gamepad_button);
     if (document.activeElement !== $("replay_fps")) $("replay_fps").value = String(st.replay_fps);
+    if ($("auto_start")) $("auto_start").checked = !!st.auto_start;
     Object.keys(SLIDERS).forEach(function (id) {
       var el = $(id); if (!el || document.activeElement === el) return;
       el.value = st[id]; setFill(el); updateLabel(id, el.value);
@@ -125,12 +156,26 @@
   });
   $("btnStopCache").addEventListener("click", function () { ipc({ t: "stop_cache" }); });
   $("btnFolder").addEventListener("click", function () { ipc({ t: "open_folder" }); });
+  // 保存位置：点击弹出系统树状目录选择器，选中即写回根目录
+  $("btnPickRoot").addEventListener("click", function () {
+    ipc({ t: "pick_folder", k: "save_root", cur: (S && S.settings && S.settings.save_root) || "" });
+  });
   $("btnPin").addEventListener("click", function () { ipc({ t: "toggle_pin" }); });
   $("btnSettings").addEventListener("click", function () {
     var s = $("settings");
     s.hidden = !s.hidden;
     $("btnSettings").classList.toggle("active", !s.hidden);
     fit();
+  });
+  // 标题栏手柄按钮：唯一的手柄状态指示 + 主动检测入口
+  $("padled").addEventListener("click", function () {
+    var led = $("padled");
+    led.classList.add("scanning");
+    led.title = "正在检测手柄…";
+    ipc({ t: "rescan_pad" });
+    setTimeout(function () {
+      led.classList.remove("scanning");
+    }, 1500);
   });
 
   var segBtns = document.querySelectorAll(".seg-btn");
@@ -140,25 +185,11 @@
     })(segBtns[j]);
   }
 
-  $("btnOpenBurst").addEventListener("click", function () {
-    ipc({ t: "set", k: "burst_folder", v: $("burst_folder").value });
-    ipc({ t: "open_folder", p: $("burst_folder").value });
-  });
-  $("burst_folder").addEventListener("change", function () {
-    ipc({ t: "set", k: "burst_folder", v: $("burst_folder").value });
-  });
-  $("btnOpenReplay").addEventListener("click", function () {
-    ipc({ t: "set", k: "replay_folder", v: $("replay_folder").value });
-    ipc({ t: "open_folder", p: $("replay_folder").value });
-  });
-  $("replay_folder").addEventListener("change", function () {
-    ipc({ t: "set", k: "replay_folder", v: $("replay_folder").value });
-  });
   $("hotkey").addEventListener("change", function (e) {
     ipc({ t: "set", k: "hotkey_vk", v: parseInt(e.target.value, 10) });
   });
-  $("gamepad_btn").addEventListener("change", function (e) {
-    ipc({ t: "set", k: "gamepad_button", v: parseInt(e.target.value, 10) });
+  $("auto_start").addEventListener("change", function (e) {
+    ipc({ t: "set", k: "auto_start", v: e.target.checked });
   });
   $("replay_fps").addEventListener("change", function (e) {
     ipc({ t: "set", k: "replay_fps", v: parseInt(e.target.value, 10) });
@@ -170,7 +201,19 @@
   });
 
   $("btn-min").addEventListener("click", function () { ipc({ t: "winmin" }); });
-  $("btn-close").addEventListener("click", function () { ipc({ t: "winclose" }); });
+  $("btn-close").addEventListener("click", function () { $("confirm").hidden = false; });
+  $("btnQuitCancel").addEventListener("click", function () { $("confirm").hidden = true; });
+  $("btnQuitOk").addEventListener("click", function () {
+    // 先切到「正在退出」视觉态，避免点击后界面毫无反馈被误认为卡死
+    var btn = $("btnQuitOk");
+    btn.textContent = "正在退出…";
+    btn.disabled = true;
+    $("btnQuitCancel").disabled = true;
+    ipc({ t: "winclose" });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !$("confirm").hidden) $("confirm").hidden = true;
+  });
   $("titlebar").addEventListener("mousedown", function (e) {
     if (e.button !== 0) return;
     if (e.target.closest("button")) return;

@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
     TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -71,7 +71,7 @@ fn cmd_event(id: u32) -> Option<TrayEvent> {
     }
 }
 
-// 自绘 32x32 渐变圆角图标（蓝紫渐变 + 白色 Z）
+// 自绘 32x32 圆角图标（绝区零荧光绿 #d8fa00 + 墨黑 Z，与主界面 logo 同色系）
 fn make_hicon() -> HICON {
     unsafe {
         let w = 32i32;
@@ -93,8 +93,10 @@ fn make_hicon() -> HICON {
         }
 
         let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
-        let c1 = (122f32, 92f32, 255f32);
-        let c2 = (63f32, 140f32, 255f32);
+        // 绝区零荧光绿 → 略深一档，保证在深色任务栏上够亮
+        let c1 = (216f32, 250f32, 0f32);
+        let c2 = (176f32, 208f32, 0f32);
+        let ink = (10f32, 11f32, 8f32);
         for y in 0..h {
             for x in 0..w {
                 let fx = x as f32 + 0.5;
@@ -134,9 +136,9 @@ fn make_hicon() -> HICON {
                     c1.2 + (c2.2 - c1.2) * t,
                 );
                 if glyph {
-                    rr = 255.0;
-                    gg = 255.0;
-                    bb = 255.0;
+                    rr = ink.0;
+                    gg = ink.1;
+                    bb = ink.2;
                 }
                 px[idx] = bb as u8;
                 px[idx + 1] = gg as u8;
@@ -253,16 +255,18 @@ fn run_tray(tx: Sender<TrayEvent>, hwnd_tx: Sender<usize>, icon: usize) {
         }
 
         let title = wide("zzz_tray");
+        // 必须是真实的（隐藏）顶层窗口：消息专用窗口 HWND_MESSAGE 无法承载 TrackPopupMenu，
+        // SetForegroundWindow 对它也无效，表现就是右键菜单弹出即消失、点不到任何菜单项。
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             cls.as_ptr(),
             title.as_ptr(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            (-3isize) as HWND, // HWND_MESSAGE
+            null_mut(),
             null_mut(),
             hinst,
             null_mut(),
@@ -332,13 +336,13 @@ impl TrayManager {
 
 impl Drop for TrayManager {
     fn drop(&mut self) {
+        // 只投递退出消息，不 join —— 消息循环线程自己会 post quit 并清理图标。
+        // 退出流程里 join 一个可能卡在 GetMessage 上的线程是「未响应」的经典来源。
         if self.hwnd != 0 {
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
             }
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.thread.take();
     }
 }

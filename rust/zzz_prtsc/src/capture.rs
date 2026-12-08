@@ -302,7 +302,7 @@ impl CaptureWorker {
         let interval = (1000.0 / fps as f32).round().max(1.0) as u32;
         for i in 0..total {
             let start = Instant::now();
-            match self.take_shot(&s.burst_folder, &format!("burst{:02}", i + 1)) {
+            match self.take_shot(&s.burst_folder(), &format!("burst{:02}", i + 1)) {
                 Ok(_) => self.emit(CaptureEvent::Progress { current: i + 1, total }),
                 Err(e) => self.emit(CaptureEvent::Error(format!("连拍第 {} 帧失败: {e}", i + 1))),
             }
@@ -313,7 +313,7 @@ impl CaptureWorker {
             // 连拍期间允许热键再次触发单张截图；StopReplay 仅用于回放
             match self.cmd_rx.try_recv() {
                 Ok(CaptureCommand::Screenshot) => {
-                    let _ = self.take_shot(&s.screenshot_folder, "shot");
+                    let _ = self.take_shot(&s.screenshot_folder(), "shot");
                 }
                 _ => {}
             }
@@ -381,7 +381,7 @@ impl CaptureWorker {
             }
         };
         let s = self.snap();
-        match write_replay(&s.replay_folder, &frames, fps) {
+        match write_replay(&s.replay_folder(), &frames, fps) {
             Ok(detail) => self.emit(CaptureEvent::Done { kind: "即时回放", detail }),
             Err(e) => self.emit(CaptureEvent::Error(e)),
         }
@@ -390,7 +390,7 @@ impl CaptureWorker {
     fn run(&mut self) {
         while let Ok(cmd) = self.cmd_rx.recv() {
             match cmd {
-                CaptureCommand::Screenshot => match self.take_shot(&self.snap().screenshot_folder, "shot") {
+                CaptureCommand::Screenshot => match self.take_shot(&self.snap().screenshot_folder(), "shot") {
                     Ok(p) => self.emit(CaptureEvent::Done {
                         kind: "截图",
                         detail: p.to_string_lossy().into_owned(),
@@ -433,7 +433,7 @@ pub fn try_run_cli() -> bool {
         return false;
     }
     let settings = Settings::load();
-    let folder = settings.screenshot_folder.clone();
+    let folder = settings.screenshot_folder();
 
     if shot {
         match capture_frame().and_then(|f| {
@@ -453,7 +453,7 @@ pub fn try_run_cli() -> bool {
         let fps = settings.burst_fps.clamp(3, 10);
         let total = ((duration * fps as f32).round() as u32).clamp(1, 100);
         let interval = (1000.0 / fps as f32).round().max(1.0) as u32;
-        let burst_dir = settings.burst_folder.clone();
+        let burst_dir = settings.burst_folder();
         for i in 0..total {
             let start = Instant::now();
             let _ = capture_frame().and_then(|f| {
@@ -489,7 +489,7 @@ pub fn try_run_cli() -> bool {
                 thread::sleep(Duration::from_secs_f32((frame_ms - el) / 1000.0));
             }
         }
-        match write_replay(&settings.replay_folder, &frames, fps) {
+        match write_replay(&settings.replay_folder(), &frames, fps) {
             Ok(d) => println!("REPLAY {} frames -> {}", frames.len(), d),
             Err(e) => eprintln!("ERR {e}"),
         }

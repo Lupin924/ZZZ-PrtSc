@@ -1,18 +1,35 @@
-//! 手柄输入：XInput(1_4 → 9_1_0) + winmm 传统手柄，动态加载，零静态依赖。
-use crate::hotkey::Debounce;
-use libloading::{Library, Symbol};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+//! 手柄输入：**完全对齐 Python 1.1.3 版的行为**。
+//!
+//! 旧版的识别逻辑（已实测确认）：
+//!   1) 先试 XInput —— View/Back 键（掩码 0x0020），按钮索引 5
+//!   2) 再试 winmm 的 joyGetDevCapsA —— 按**设备名**判断类型，但**任何手柄都用按钮索引 8**
+//!   3) 关键：PS5 在 Windows 上常被注册成通用名
+//!      （实测本机叫「Microsoft 电脑游戏控制器」，15 个按钮），
+//!      名字不带 Sony/DualSense，旧版照样按 generic 处理并监听 index 8。
+//!      所以「名字匹配」只决定显示文案，**不影响能否触发**。
+//!
+//! 本实现照搬这套：winmm 优先（本机 PS5 走这条），XInput 兜底。
+
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-// 手柄按键可配置：分别保存「XInput 按钮掩码」与「winmm 按钮位」，
-// 由设置界面选择，默认 Back/View(0x0020)，兼容 PS5 Create(winmm bit8)。
+use libloading::{Library, Symbol};
 
-#[derive(Debug, Clone, Copy)]
+use crate::hotkey::Debounce;
+
+#[derive(Debug, Clone)]
 pub enum GamepadEvent {
+    /// 触发截图
     Screenshot,
+    /// 识别到手柄（显示用）
+    Connected(String),
+    /// 手柄断开
+    Disconnected,
+    /// 手动检测完成
+    RescanDone,
 }
 
 #[repr(C)]
@@ -52,8 +69,53 @@ struct JoyInfoEx {
     reserved2: u32,
 }
 
+#[repr(C)]
+struct JoyCaps {
+    mid: u16,
+    pid: u16,
+    pname: [u8; 32],
+    xmin: u32,
+    xmax: u32,
+    ymin: u32,
+    ymax: u32,
+    zmin: u32,
+    zmax: u32,
+    num_buttons: u32,
+    period_min: u32,
+    period_max: u32,
+    rmin: u32,
+    rmax: u32,
+    umin: u32,
+    umax: u32,
+    vmin: u32,
+    vmax: u32,
+    caps: u32,
+    max_axes: u32,
+    num_axes: u32,
+    max_buttons: u32,
+    reg_key: [u8; 32],
+    oem_vxd: [u8; 260],
+}
+
+impl Default for JoyCaps {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+impl JoyCaps {
+    fn name(&self) -> String {
+        let end = self.pname.iter().position(|&b| b == 0).unwrap_or(self.pname.len());
+        // 旧版用 GBK 解码；这里先按 UTF-8 试，失败用 GBK 表直接映射不可行，
+        // 简单起见做 ASCII 过滤 + 原文展示
+        let raw = &self.pname[..end];
+        String::from_utf8_lossy(raw).trim().to_string()
+    }
+}
+
 type XInputGetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 type JoyGetNumDevs = unsafe extern "system" fn() -> u32;
+type JoyGetDevCapsA = unsafe extern "system" fn(u32, *mut JoyCaps, u32) -> u32;
 type JoyGetPosEx = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
 
 struct XInputApi {
@@ -64,6 +126,7 @@ struct XInputApi {
 struct WinmmApi {
     _lib: Library,
     num_devs: Symbol<'static, JoyGetNumDevs>,
+    dev_caps: Symbol<'static, JoyGetDevCapsA>,
     get_pos: Symbol<'static, JoyGetPosEx>,
 }
 
@@ -85,71 +148,56 @@ fn load_winmm() -> Option<WinmmApi> {
     unsafe {
         let lib = Library::new("winmm.dll").ok()?;
         let num = lib.get::<JoyGetNumDevs>(b"joyGetNumDevs").ok()?;
+        let caps = lib.get::<JoyGetDevCapsA>(b"joyGetDevCapsA").ok()?;
         let pos = lib.get::<JoyGetPosEx>(b"joyGetPosEx").ok()?;
         let num: Symbol<'static, JoyGetNumDevs> = std::mem::transmute(num);
+        let caps: Symbol<'static, JoyGetDevCapsA> = std::mem::transmute(caps);
         let pos: Symbol<'static, JoyGetPosEx> = std::mem::transmute(pos);
-        Some(WinmmApi { _lib: lib, num_devs: num, get_pos: pos })
+        Some(WinmmApi { _lib: lib, num_devs: num, dev_caps: caps, get_pos: pos })
     }
 }
 
-fn dispatch(tx: &Sender<GamepadEvent>, debounce: &Debounce) {
-    if debounce.try_fire() {
-        let _ = tx.send(GamepadEvent::Screenshot);
-    }
+// ---------------- 管理器 ----------------
+
+/// 检测结果
+struct Detected {
+    api: Api,
+    dev_id: u32,
+    name: String,
+    num_buttons: u32,
 }
 
-fn edge_xinput(new: u16, old: &mut u16, mask: u16, tx: &Sender<GamepadEvent>, debounce: &Debounce) {
-    if (new & !*old) & mask != 0 {
-        dispatch(tx, debounce);
-    }
-    *old = new;
-}
-
-fn edge_winmm(new: u32, old: &mut u32, bit: u32, tx: &Sender<GamepadEvent>, debounce: &Debounce) {
-    if (new & !*old) & bit != 0 {
-        dispatch(tx, debounce);
-    }
-    *old = new;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Api {
+    XInput,
+    Winmm,
 }
 
 pub struct GamepadManager {
     tx: Sender<GamepadEvent>,
     enabled: Arc<AtomicBool>,
     debounce: Arc<Debounce>,
-    mask: Arc<AtomicU32>,
-    bit: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
+    rescan: Arc<AtomicBool>,
+    connected: Arc<Mutex<bool>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl GamepadManager {
-    pub fn new(
-        tx: Sender<GamepadEvent>,
-        enabled: bool,
-        debounce: Arc<Debounce>,
-        xinput_mask: u32,
-        winmm_bit: u32,
-    ) -> Self {
+    pub fn new(tx: Sender<GamepadEvent>, enabled: bool, debounce: Arc<Debounce>) -> Self {
         Self {
             tx,
             enabled: Arc::new(AtomicBool::new(enabled)),
             debounce,
-            mask: Arc::new(AtomicU32::new(xinput_mask)),
-            bit: Arc::new(AtomicU32::new(winmm_bit)),
             cancel: Arc::new(AtomicBool::new(false)),
+            rescan: Arc::new(AtomicBool::new(false)),
+            connected: Arc::new(Mutex::new(false)),
             handle: None,
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    /// 切换绑定的手柄按键（XInput 掩码 + winmm 按钮位）
-    pub fn set_button(&self, xinput_mask: u32, winmm_bit: u32) {
-        self.mask.store(xinput_mask, Ordering::Relaxed);
-        self.bit.store(winmm_bit, Ordering::Relaxed);
+    pub fn request_rescan(&self) {
+        self.rescan.store(true, Ordering::Relaxed);
     }
 
     pub fn start(&mut self) {
@@ -159,60 +207,121 @@ impl GamepadManager {
         let tx = self.tx.clone();
         let enabled = self.enabled.clone();
         let debounce = self.debounce.clone();
-        let mask = self.mask.clone();
-        let bit = self.bit.clone();
         let cancel = self.cancel.clone();
+        let rescan = self.rescan.clone();
+        let connected = self.connected.clone();
+
         self.handle = Some(thread::spawn(move || {
             let xinput = load_xinput();
             let winmm = load_winmm();
-            if xinput.is_none() && winmm.is_none() {
-                crate::log::info("未检测到手柄 API，手柄通道休眠");
-            }
-            let mut prev_x = [0u16; 4];
-            let mut prev_joy = 0u32;
-            let mut idle_polls = 0u32;
+
+            let mut det: Option<Detected> = None;
+            let mut prev_xinput: u16 = 0;
+            let mut prev_joy_buttons: u32 = 0;
+            let mut idle_streak: u32 = 0;
+
             while !cancel.load(Ordering::Relaxed) {
                 if !enabled.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(200));
+                    thread::sleep(Duration::from_millis(400));
                     continue;
                 }
-                let m = mask.load(Ordering::Relaxed) as u16;
-                let b = bit.load(Ordering::Relaxed);
-                let mut active = false;
-                if let Some(api) = &xinput {
-                    for i in 0..4u32 {
-                        let mut state = XInputState::default();
-                        let code = unsafe { (api.get_state)(i, &mut state) };
-                        if code == 0 {
-                            active = true;
-                            edge_xinput(state.gamepad.buttons, &mut prev_x[i as usize], m, &tx, &debounce);
-                        } else {
-                            prev_x[i as usize] = 0;
+
+                // 手动检测标志：swap 会清掉，先记下来，后面用它决定是否回 RescanDone
+                let manual = rescan.swap(false, Ordering::Relaxed);
+                let want_scan = manual || det.is_none();
+
+                if want_scan {
+                    if det.is_some() {
+                        det = None;
+                        if let Ok(mut c) = connected.lock() {
+                            *c = false;
+                        }
+                        let _ = tx.send(GamepadEvent::Disconnected);
+                    }
+                    det = detect(&xinput, &winmm);
+                    match &det {
+                        Some(d) => {
+                            crate::log::info(&format!(
+                                "手柄已连接: {} (API={}, 按钮数={})",
+                                d.name,
+                                if d.api == Api::XInput { "xinput" } else { "winmm" },
+                                d.num_buttons
+                            ));
+                            let _ = tx.send(GamepadEvent::Connected(d.name.clone()));
+                            if let Ok(mut c) = connected.lock() {
+                                *c = true;
+                            }
+                            prev_xinput = 0;
+                            prev_joy_buttons = 0;
+                        }
+                        None => {
+                            crate::log::info("未检测到手柄");
                         }
                     }
-                }
-                if let Some(api) = &winmm {
-                    let num = unsafe { (api.num_devs)() };
-                    if num > 0 {
-                        let mut info = JoyInfoEx::default();
-                        info.size = std::mem::size_of::<JoyInfoEx>() as u32;
-                        info.flags = 0x0000_0001; // JOY_RETURNBUTTONS
-                        if unsafe { (api.get_pos)(0, &mut info) } == 0 {
-                            active = true;
-                            edge_winmm(info.buttons, &mut prev_joy, b, &tx, &debounce);
-                        }
+                    // 手动检测才回 RescanDone（用 manual 而不是再读 rescan，后者已被清掉）
+                    if manual {
+                        let _ = tx.send(GamepadEvent::RescanDone);
                     }
                 }
-                if active {
-                    idle_polls = 0;
-                    thread::sleep(Duration::from_millis(50));
+
+                if let Some(d) = &det {
+                    let mut changed = false;
+                    match d.api {
+                        Api::XInput => {
+                            if let Some(api) = &xinput {
+                                let mut st = XInputState::default();
+                                if unsafe { (api.get_state)(d.dev_id, &mut st) } == 0 {
+                                    // 旧版：XInput 的 Share = VIEW/BACK（0x0020），按钮索引 5
+                                    const XINPUT_BACK: u16 = 0x0020;
+                                    let now = st.gamepad.buttons & XINPUT_BACK;
+                                    let old = prev_xinput & XINPUT_BACK;
+                                    if now != 0 && old == 0 {
+                                        fire(&tx, &debounce, "手柄(View)");
+                                        changed = true;
+                                    }
+                                    prev_xinput = st.gamepad.buttons;
+                                }
+                            }
+                        }
+                        Api::Winmm => {
+                            if let Some(api) = &winmm {
+                                let mut info = JoyInfoEx::default();
+                                info.size = std::mem::size_of::<JoyInfoEx>() as u32;
+                                info.flags = 0x0000_0080; // JOY_RETURNBUTTONS
+                                if unsafe { (api.get_pos)(d.dev_id, &mut info) } == 0 {
+                                    // 旧版：任何 winmm 手柄都监听 **按钮索引 8**（bit 8）
+                                    const SHARE_IDX: u32 = 8;
+                                    let mask = 1u32 << SHARE_IDX;
+                                    let now = info.buttons & mask;
+                                    let old = prev_joy_buttons & mask;
+                                    if now != 0 && old == 0 {
+                                        fire(&tx, &debounce, "手柄(Share)");
+                                        changed = true;
+                                    }
+                                    prev_joy_buttons = info.buttons;
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        idle_streak = 0;
+                    } else {
+                        idle_streak += 1;
+                    }
+                    let wait = if idle_streak < 20 {
+                        50
+                    } else if idle_streak < 200 {
+                        100
+                    } else {
+                        200
+                    };
+                    thread::sleep(Duration::from_millis(wait));
                 } else {
-                    idle_polls += 1;
-                    thread::sleep(Duration::from_millis(if idle_polls > 10 { 300 } else { 100 }));
+                    thread::sleep(Duration::from_millis(500));
                 }
             }
         }));
-        crate::log::info("手柄监控已启动");
+        crate::log::info("手柄监控已启动（winmm + XInput，对齐 1.1.3 版行为）");
     }
 
     pub fn stop(&mut self) {
@@ -229,5 +338,64 @@ impl Drop for GamepadManager {
         if self.handle.is_some() {
             self.stop();
         }
+    }
+}
+
+fn fire(tx: &Sender<GamepadEvent>, debounce: &Debounce, source: &str) {
+    if debounce.try_fire() {
+        crate::log::info(&format!("{source} 触发截图"));
+        let _ = tx.send(GamepadEvent::Screenshot);
+    }
+}
+
+/// 检测手柄：XInput 优先，其次 winmm（与 1.1.3 版一致）
+fn detect(xinput: &Option<XInputApi>, winmm: &Option<WinmmApi>) -> Option<Detected> {
+    // 1) XInput
+    if let Some(api) = xinput {
+        for uid in 0..4u32 {
+            let mut st = XInputState::default();
+            if unsafe { (api.get_state)(uid, &mut st) } == 0 {
+                return Some(Detected {
+                    api: Api::XInput,
+                    dev_id: uid,
+                    name: format!("Xbox 控制器 {}", uid + 1),
+                    num_buttons: 16,
+                });
+            }
+        }
+    }
+    // 2) winmm —— 任何设备都接受（旧版行为），名字只用于显示
+    if let Some(api) = winmm {
+        let n = unsafe { (api.num_devs)() }.min(16);
+        for dev_id in 0..n {
+            let mut caps = JoyCaps::default();
+            let r = unsafe { (api.dev_caps)(dev_id, &mut caps, std::mem::size_of::<JoyCaps>() as u32) };
+            if r == 0 {
+                let raw = caps.name();
+                let label = classify(&raw, caps.num_buttons);
+                return Some(Detected {
+                    api: Api::Winmm,
+                    dev_id,
+                    name: label,
+                    num_buttons: caps.num_buttons,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// 名字只决定显示文案；**所有 winmm 手柄都按按钮索引 8 处理**（旧版行为）
+fn classify(raw: &str, num_buttons: u32) -> String {
+    let low = raw.to_lowercase();
+    if low.contains("sony") || low.contains("dualsense") || low.contains("ps5") || low.contains("wireless controller") {
+        "PS5 DualSense".to_string()
+    } else if low.contains("switch") || low.contains("pro controller") {
+        "Switch Pro".to_string()
+    } else if raw.is_empty() {
+        format!("手柄（{} 键）", num_buttons)
+    } else {
+        // 本机 PS5 走这里：名字是「Microsoft 电脑游戏控制器」
+        format!("手柄 · {}（{} 键）", raw, num_buttons)
     }
 }

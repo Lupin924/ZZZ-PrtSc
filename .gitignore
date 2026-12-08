@@ -61,3 +61,7 @@ PrintScreenTool/
 
 # User data
 settings.json
+
+# Rust 分发产物（编译输出/运行时缓存，不入库）
+dist-v2-rust/
+*.exe.old

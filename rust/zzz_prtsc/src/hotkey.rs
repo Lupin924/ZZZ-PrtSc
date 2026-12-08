@@ -377,6 +377,45 @@ impl HotkeyManager {
         if let Some(s) = inner.hook.lock().unwrap().take() { let _ = s.handle.join(); }
         crate::log::info("热键管理器已停止");
     }
+
+    /// 带超时的停止：退出流程里用这个，绝不因为某个钩子线程卡住而让界面「未响应」。
+    /// 超时后放弃 join（进程随后会直接结束，线程随之销毁）。
+    pub fn shutdown(&self, timeout: Duration) {
+        let inner = &self.inner;
+        inner.cancel.store(true, Ordering::Relaxed);
+        let tid = HOOK_TID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+        }
+        let hwnd = HOTKEY_WINDOW.load(Ordering::SeqCst) as HWND;
+        if hwnd as isize != 0 {
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        if let Some(h) = inner.poll.lock().unwrap().take() { handles.push(h); }
+        if let Some(h) = inner.register.lock().unwrap().take() { handles.push(h); }
+        if let Some(h) = inner.watchdog.lock().unwrap().take() { handles.push(h); }
+        if let Some(s) = inner.hook.lock().unwrap().take() { handles.push(s.handle); }
+
+        for h in handles {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                crate::log::warn("热键线程未在超时内结束，放弃等待");
+                break;
+            }
+            // 逐个 join，但不阻塞超过总超时（std 没有带超时的 join，用轮询 is_finished 兜底）
+            let spin_deadline = Instant::now() + remain;
+            while !h.is_finished() && Instant::now() < spin_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        crate::log::info("热键管理器已停止（带超时）");
+    }
 }
 
 impl Drop for HotkeyManager {

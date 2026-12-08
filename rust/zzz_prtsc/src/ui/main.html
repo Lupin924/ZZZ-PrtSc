@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="dark">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ZZZ 截图</title>
 <style>/*__CSS__*/</style>
@@ -12,8 +12,12 @@
   <header class="titlebar" id="titlebar">
     <div class="brand">
       <img class="applogo" src="data:image/png;base64,__ICON_B64__" alt="" />
-      <span class="name">ZZZ 截图</span>
+      
       <div class="run-status" id="runpill" data-on="1"><span class="rdot"></span><span id="runlabel">运行中</span></div>
+      <button class="padled" id="padled" title="手柄指示灯 · 点击主动识别" aria-label="手柄指示灯">
+        <svg viewBox="0 0 20 20"><path d="M6.2 6.5h7.6a3.4 3.4 0 0 1 3.3 2.7l.6 3.2a2 2 0 0 1-3.5 1.7L12.7 12H7.3l-1.5 2.1a2 2 0 0 1-3.5-1.7l.6-3.2a3.4 3.4 0 0 1 3.3-2.7z"/><circle cx="7" cy="9.4" r=".7" fill="currentColor" stroke="none"/><circle cx="13" cy="9.4" r=".7" fill="currentColor" stroke="none"/><path d="M4.6 9.4h1.6M5.4 8.6v1.6" stroke-width="1.2"/><path d="M13.6 8.9h1.2M13.6 9.9h1.2" stroke-width="1.2"/></svg>
+        <span class="leddot"></span>
+      </button>
     </div>
     <div class="winbtns">
       <button class="winbtn" id="btnPin" title="钉在桌面">
@@ -30,11 +34,18 @@
 
   <main class="body">
     <section class="hero">
-      <div class="hero-head">
-        <div class="hero-mode" id="modeName">普通截图</div>
-        <div class="statusline"><span class="sdot"></span><span id="status">就绪</span></div>
+      <div class="hero-row">
+        <div class="hero-main">
+          <div class="hero-mode" id="modeName">普通截图</div>
+          <div class="statusline">
+            <span class="sdot"></span><span id="status">就绪</span>
+          </div>
+        </div>
+        <button class="trigger" id="trigger" title="截一张">
+          <svg id="triggerIcon" viewBox="0 0 20 20"><path d="M7 4.4v11.2l8.4-5.6z" fill="currentColor" stroke="none"/></svg>
+          <span class="trigger-text" id="triggerLabel">截一张</span>
+        </button>
       </div>
-      <button class="trigger" id="trigger"><span id="triggerLabel">截一张</span></button>
       <div class="cachebar" id="cachebar" hidden>
         <span class="cachest" title="正在缓存最近画面"><span class="lp"></span></span>
         <button class="sbtn stop" id="btnStopCache" title="停止缓存">
@@ -71,10 +82,6 @@
         <label>键盘热键</label>
         <select id="hotkey"></select>
       </div>
-      <div class="set-row">
-        <label>手柄按键</label>
-        <select id="gamepad_btn"></select>
-      </div>
       <div class="set-row col">
         <div class="lbl"><span>连拍时长</span><b id="v-burst_duration">3 s</b></div>
         <input type="range" id="burst_duration" min="3" max="10" step="1" />
@@ -83,14 +90,13 @@
         <div class="lbl"><span>连拍频率</span><b id="v-burst_fps">3 张/秒</b></div>
         <input type="range" id="burst_fps" min="3" max="10" step="1" />
       </div>
-      <div class="set-row">
-        <label>连拍目录</label>
-        <div class="folder">
-          <input id="burst_folder" type="text" spellcheck="false" placeholder="连拍保存目录" />
-          <button class="mini" id="btnOpenBurst" title="打开目录">
-            <svg viewBox="0 0 20 20"><path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.2l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v6.3A1.5 1.5 0 0 1 16 15.5H4A1.5 1.5 0 0 1 2.5 14z"/></svg>
-          </button>
-        </div>
+      <div class="set-row col">
+        <div class="lbl"><span>保存位置</span></div>
+        <button class="pathbtn" id="btnPickRoot" title="选择保存根目录">
+          <svg viewBox="0 0 20 20"><path d="M3 5.2a1.6 1.6 0 0 1 1.6-1.6h3.1l1.6 1.8h6.1A1.6 1.6 0 0 1 17 7v7.8a1.6 1.6 0 0 1-1.6 1.6H4.6A1.6 1.6 0 0 1 3 14.8z"/></svg>
+          <span id="saveRootText">选择文件夹…</span>
+        </button>
+        <div class="pathhint">连拍与回放会自动在该目录下建立 Burst / Replay 子目录</div>
       </div>
       <div class="set-row col">
         <div class="lbl"><span>回放时长</span><b id="v-replay_seconds">6 s</b></div>
@@ -104,17 +110,24 @@
           <option value="60">60 fps</option>
         </select>
       </div>
-      <div class="set-row">
-        <label>回放目录</label>
-        <div class="folder">
-          <input id="replay_folder" type="text" spellcheck="false" placeholder="回放保存目录" />
-          <button class="mini" id="btnOpenReplay" title="打开目录">
-            <svg viewBox="0 0 20 20"><path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.2l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v6.3A1.5 1.5 0 0 1 16 15.5H4A1.5 1.5 0 0 1 2.5 14z"/></svg>
-          </button>
-        </div>
-      </div>
+      <label class="switch-row" for="auto_start">
+        <span class="srow-label">开机自启动</span>
+        <input type="checkbox" id="auto_start" />
+        <span class="track"></span>
+      </label>
     </section>
   </main>
+</div>
+
+<div class="confirm" id="confirm" hidden>
+  <div class="confirm-card">
+    <div class="confirm-title">退出 ZZZ 截图？</div>
+    <div class="confirm-sub">热键与手柄监听会一并停止</div>
+    <div class="confirm-row">
+      <button class="cbtn" id="btnQuitCancel">取消</button>
+      <button class="cbtn danger" id="btnQuitOk">退出</button>
+    </div>
+  </div>
 </div>
 <script>/*__JS__*/</script>
 </body>

@@ -6,11 +6,151 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG_FILE: OnceLock<std::sync::Mutex<Option<std::fs::File>>> = OnceLock::new();
 
+/// 可写数据目录：MSIX 打包后 `current_dir()` 是只读的包安装目录，不能往里写；
+/// 且 MSIX full-trust 进程里 `%LOCALAPPDATA%` 环境变量可能缺失或被裁剪。
+/// 统一改为可写位置——优先用 Win32 SHGetKnownFolderPath(FOLDERID_LocalAppData) 拿真实
+/// 的本地 AppData，再退回环境变量，最后退回 current_dir。
+/// settings.json / 日志 / 默认截图目录都基于它，保证 MSIX 下配置与日志能正常落盘。
+pub fn data_dir() -> PathBuf {
+    // MSIX 全信任应用里 SHGetKnownFolderPath 会返回虚拟化路径，
+    // 目录能建但不一定能写文件。因此每个候选都做「真写一次」验证。
+    if let Some(la) = local_appdata_win32() {
+        let d = la.join("ZZZ PrtSc");
+        if verify_writable(&d) {
+            return d;
+        }
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        if !la.is_empty() {
+            let d = PathBuf::from(la).join("ZZZ PrtSc");
+            if verify_writable(&d) {
+                return d;
+            }
+        }
+    }
+    // 最终兜底：%APPDATA% 或 用户目录
+    if let Ok(ro) = std::env::var("APPDATA") {
+        if !ro.is_empty() {
+            let d = PathBuf::from(ro).join("ZZZ PrtSc");
+            if verify_writable(&d) {
+                return d;
+            }
+        }
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        if !up.is_empty() {
+            let d = PathBuf::from(up).join("ZZZ PrtSc");
+            if verify_writable(&d) {
+                return d;
+            }
+        }
+    }
+    std::env::temp_dir().join("ZZZ PrtSc")
+}
+
+/// 建目录并真实写一个探针文件，确认可写。
+fn verify_writable(dir: &PathBuf) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write_probe");
+    match std::fs::write(&probe, b"1") {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+
+/// 通过 COM（SHGetKnownFolderPath）取 %LOCALAPPDATA% 的真实路径。
+#[cfg(target_os = "windows")]
+fn local_appdata_win32() -> Option<PathBuf> {
+    #[repr(C)]
+    struct GUID { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    // FOLDERID_LocalAppData = {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
+    const FOLDERID_LOCALAPPDATA: GUID = GUID {
+        data1: 0xF1B32785, data2: 0x6FBA, data3: 0x4FCF,
+        data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const GUID, dwflags: u32, htoken: isize, ppszpath: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
+    unsafe {
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_LOCALAPPDATA, 0, 0, &mut out);
+        if hr != 0 || out.is_null() {
+            return None;
+        }
+        // 转宽字符串到 String
+        let mut len = 0usize;
+        while *out.add(len) != 0 { len += 1; }
+        let slice = std::slice::from_raw_parts(out, len);
+        let s = String::from_utf16_lossy(slice);
+        CoTaskMemFree(out as *mut std::ffi::c_void);
+        if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_appdata_win32() -> Option<PathBuf> { None }
+
+/// 取用户「图片」目录（FOLDERID_Pictures）。用于默认截图保存路径，
+/// 与原 Python 版 `Path.home()/Pictures/Screenshots` 保持一致。
+#[cfg(target_os = "windows")]
+pub fn pictures_dir() -> PathBuf {
+    #[repr(C)]
+    struct GUID { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    // FOLDERID_Pictures = {33E28130-4E1E-4676-835A-98395C3BC3BB}
+    const FOLDERID_PICTURES: GUID = GUID {
+        data1: 0x33E28130, data2: 0x4E1E, data3: 0x4676,
+        data4: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const GUID, dwflags: u32, htoken: isize, ppszpath: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
+    unsafe {
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_PICTURES, 0, 0, &mut out);
+        if hr != 0 || out.is_null() {
+            // 取不到就退回 用户目录\Pictures
+            let home = std::env::var("USERPROFILE").unwrap_or_default();
+            return PathBuf::from(home).join("Pictures");
+        }
+        let mut len = 0usize;
+        while *out.add(len) != 0 { len += 1; }
+        let slice = std::slice::from_raw_parts(out, len);
+        let s = String::from_utf16_lossy(slice);
+        CoTaskMemFree(out as *mut std::ffi::c_void);
+        if s.is_empty() {
+            let home = std::env::var("USERPROFILE").unwrap_or_default();
+            PathBuf::from(home).join("Pictures")
+        } else {
+            PathBuf::from(s)
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn pictures_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join("Pictures")
+}
+
 fn file() -> &'static std::sync::Mutex<Option<std::fs::File>> {
     LOG_FILE.get_or_init(|| {
-        let path = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("zzz_prtsc.log");
+        let path = data_dir().join("zzz_prtsc.log");
         let f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

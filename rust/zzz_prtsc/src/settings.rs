@@ -8,50 +8,56 @@ use std::path::PathBuf;
 pub struct Settings {
     /// 总开关（内部保留）
     pub enabled: bool,
-    /// 单张截图保存目录（内部保留，不在设置面板暴露）
-    pub screenshot_folder: String,
+    /// 保存根目录（唯一可配置目录）。三种模式自动在其中建子目录：
+    ///   普通截图 → 根目录本身
+    ///   连拍     → 根目录\Burst
+    ///   回放     → 根目录\Replay
+    pub save_root: String,
     /// 连拍时长（秒）
     pub burst_duration: f32,
     /// 连拍频率（张/秒）
     pub burst_fps: u32,
-    /// 连拍保存目录
-    pub burst_folder: String,
     /// 回放时长（秒）
     pub replay_seconds: f32,
     /// 回放帧率
     pub replay_fps: u32,
-    /// 回放保存目录
-    pub replay_folder: String,
     /// 关闭窗口时最小化到托盘（内部固定 true）
     pub minimize_to_tray: bool,
     /// 截图热键（键盘，固定可选，默认 PrintScreen = 0x2C）
     pub hotkey_vk: u32,
     pub hotkey_enabled: bool,
-    /// 手柄触发按键（XInput 按钮掩码，默认 Back/View = 0x0020）
+    /// 手柄触发按键编码（沿用旧版 XInput 掩码，默认 Create/View = 0x0020）
     pub gamepad_button: u32,
     /// 手柄控制（自动检测，内部固定 true）
     pub gamepad_enabled: bool,
     /// 旧版残留字段，保留以兼容历史 settings.json
     pub widget_enabled: bool,
     pub widget_opacity: f32,
+
+    // ---- 界面状态记忆（退出时保存，启动时恢复）----
+    /// 上次窗口左上角 X（未保存过为 NULL 表示用默认位置）
+    pub window_x: Option<i32>,
+    /// 上次窗口左上角 Y
+    pub window_y: Option<i32>,
+    /// 上次所在模式：0=普通截图 1=连拍 2=回放
+    pub last_mode: u8,
+    /// 上次是否钉在桌面
+    pub last_pinned: bool,
+    /// 随系统自启动
+    pub auto_start: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let base = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("screenshots");
-        let burst = base.join("Burst");
-        let replay = base.join("Replay");
+        // 默认根目录：图片\Screenshots；Burst/Replay 由 save_root 派生，不再单独存
+        let base = crate::log::pictures_dir().join("Screenshots");
         Self {
             enabled: true,
-            screenshot_folder: base.to_string_lossy().into_owned(),
+            save_root: base.to_string_lossy().into_owned(),
             burst_duration: 3.0,
             burst_fps: 3,
-            burst_folder: burst.to_string_lossy().into_owned(),
             replay_seconds: 6.0,
             replay_fps: 30,
-            replay_folder: replay.to_string_lossy().into_owned(),
             minimize_to_tray: true,
             hotkey_vk: 0x2C,
             hotkey_enabled: true,
@@ -59,15 +65,37 @@ impl Default for Settings {
             gamepad_enabled: true,
             widget_enabled: false,
             widget_opacity: 0.85,
+            window_x: None,
+            window_y: None,
+            last_mode: 0,
+            last_pinned: false,
+            auto_start: false,
         }
     }
 }
 
 impl Settings {
+    /// 普通截图目录 = 根目录
+    pub fn screenshot_folder(&self) -> String {
+        self.save_root.clone()
+    }
+    /// 连拍目录 = 根目录\Burst
+    pub fn burst_folder(&self) -> String {
+        std::path::Path::new(&self.save_root)
+            .join("Burst")
+            .to_string_lossy()
+            .into_owned()
+    }
+    /// 回放目录 = 根目录\Replay
+    pub fn replay_folder(&self) -> String {
+        std::path::Path::new(&self.save_root)
+            .join("Replay")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     pub fn path() -> PathBuf {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("settings.json")
+        crate::log::data_dir().join("settings.json")
     }
 
     pub fn load() -> Self {
@@ -75,6 +103,32 @@ impl Settings {
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 let text = text.trim_start_matches('\u{feff}');
+                // 先解析成通用 JSON，取出旧版遗留字段用于迁移 save_root
+                let legacy_raw: Option<serde_json::Value> = serde_json::from_str(text).ok();
+                struct LegacyRoots(Option<String>);
+                impl LegacyRoots {
+                    fn get(&self) -> Option<String> { self.0.clone() }
+                }
+                let legacy_roots = {
+                    let mut root = None;
+                    if let Some(v) = &legacy_raw {
+                        // 优先 screenshot_folder（截图目录=根），其次 burst_folder 去尾部 \Burst
+                        if let Some(sf) = v.get("screenshot_folder").and_then(|x| x.as_str()) {
+                            if !sf.trim().is_empty() {
+                                root = Some(sf.trim().to_string());
+                            }
+                        }
+                        if root.is_none() {
+                            if let Some(bf) = v.get("burst_folder").and_then(|x| x.as_str()) {
+                                if !bf.trim().is_empty() {
+                                    let p = std::path::Path::new(bf.trim());
+                                    root = p.parent().map(|pp| pp.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                    }
+                    LegacyRoots(root)
+                };
                 match serde_json::from_str::<Self>(text) {
                     Ok(mut s) => {
                         let d = Self::default();
@@ -100,14 +154,14 @@ impl Settings {
                         if s.hotkey_vk == 0 {
                             s.hotkey_vk = d.hotkey_vk;
                         }
-                        if s.burst_folder.is_empty() {
-                            s.burst_folder = d.burst_folder;
-                        }
-                        if s.replay_folder.is_empty() {
-                            s.replay_folder = d.replay_folder;
-                        }
-                        if s.screenshot_folder.is_empty() {
-                            s.screenshot_folder = d.screenshot_folder;
+                        if s.save_root.is_empty() {
+                            // 旧版配置没有 save_root：从 screenshot_folder / burst_folder 推导根目录
+                            let legacy = legacy_roots.get();
+                            if let Some(root) = legacy {
+                                s.save_root = root;
+                            } else {
+                                s.save_root = d.save_root;
+                            }
                         }
                         s
                     }
