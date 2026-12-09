@@ -367,6 +367,14 @@ pub fn has_cache() -> bool {
     cache_path().is_file()
 }
 
+/// 清掉缓存分片目录（上次被强杀时来不及自己收拾，避免长期占盘）
+pub fn cleanup_cache_dir() {
+    let dir = std::env::temp_dir().join("zzz_prtsc_cache");
+    if dir.is_dir() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn label_of(encoder: &str, capture: &str) -> String {
     let enc = match encoder {
         "h264_nvenc" => "NVENC 硬件编码",

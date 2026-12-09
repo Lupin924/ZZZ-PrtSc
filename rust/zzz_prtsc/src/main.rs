@@ -26,6 +26,9 @@ fn main() {
         return;
     }
 
+    // 清掉上次异常退出（被强杀）留下的回放缓存分片，避免长期占盘
+    hwrec::cleanup_cache_dir();
+
     if let Err(e) = webui::run() {
         log::error(&format!("启动失败: {e}"));
         eprintln!("启动失败: {e}");
