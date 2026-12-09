@@ -957,12 +957,13 @@ fn hw_loop(
                 (
                     s.replay_fps.clamp(1, 120),
                     s.replay_seconds.clamp(1.0, 30.0),
+                    s.replay_max_height,
                 )
             })
-            .unwrap_or((30, 6.0))
+            .unwrap_or((30, 6.0, 720))
     };
-    let (mut fps, mut secs) = read();
-    let rec = match hwrec::Recorder::start(cap, secs, fps) {
+    let (mut fps, mut secs, mut max_h) = read();
+    let rec = match hwrec::Recorder::start(cap, secs, fps, max_h) {
         Ok(r) => r,
         Err(e) => {
             hwrec::clear_cache();
@@ -979,15 +980,16 @@ fn hw_loop(
     let mut ok = true;
 
     while !stop.load(Ordering::Relaxed) {
-        let (cur_fps, cur_secs) = read();
-        // 帧率/时长变了：换一段新的分片序列（旧缓冲的时长口径已经不对了）
-        if cur_fps != fps || (cur_secs - secs).abs() > 0.01 {
+        let (cur_fps, cur_secs, cur_h) = read();
+        // 帧率/时长/画质变了：换一段新的分片序列（旧缓冲的时长口径已经不对了）
+        if cur_fps != fps || (cur_secs - secs).abs() > 0.01 || cur_h != max_h {
             fps = cur_fps;
             secs = cur_secs;
+            max_h = cur_h;
             if let Ok(mut g) = hw.lock() {
                 *g = None;
             }
-            match hwrec::Recorder::start(cap, secs, fps) {
+            match hwrec::Recorder::start(cap, secs, fps, max_h) {
                 Ok(r) => {
                     if let Ok(mut g) = hw.lock() {
                         *g = Some(r);

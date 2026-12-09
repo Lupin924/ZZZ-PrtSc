@@ -40,7 +40,15 @@ pub struct Cap {
 impl Cap {
     /// 编码分片到 dir 的完整命令行。
     /// `limit` 给 Some 时在输入前加 `-t`，让 ffmpeg 自己到点退出（探测用，避免残留进程）
-    fn segment_args(&self, dir: &Path, bitrate: &str, gop: u32, limit: Option<f32>) -> Vec<String> {
+    /// `scale` 给 Some(高度) 时缩放到该高度（回放画质设置）
+    fn segment_args(
+        &self,
+        dir: &Path,
+        bitrate: &str,
+        gop: u32,
+        limit: Option<f32>,
+        scale: Option<u32>,
+    ) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
         let mut head = self.head.clone();
         if let Some(secs) = limit {
@@ -49,6 +57,18 @@ impl Cap {
                 head.insert(pos, "-t".to_string());
                 head.insert(pos + 1, format!("{secs}"));
             }
+        }
+        if let Some(h) = scale {
+            let s = format!("scale=-2:{h}");
+            if let Some(pos) = head.iter().position(|x| x == "-vf") {
+                // 已有 hwdownload,format=bgra，追加缩放即可
+                let merged = format!("{},{}", head[pos + 1], s);
+                head[pos + 1] = merged;
+            } else if self.capture == "gdigrab" {
+                head.push("-vf".into());
+                head.push(s);
+            }
+            // ddagrab + NVENC 是零拷贝 d3d11 帧，filter 里缩不了；GPU 编码几乎不占 CPU，保持原画质
         }
         a.extend(head);
         a.push("-c:v".into());
@@ -285,7 +305,7 @@ fn try_candidate(ff: &Path, c: &Candidate, dir: &Path, fps: u32) -> Option<f64> 
         capture: c.capture.to_string(),
     };
     let mut args = vec!["-hide_banner".to_string(), "-loglevel".into(), "error".into()];
-    args.extend(cap.segment_args(dir, "8M", fps, Some(3.0)));
+    args.extend(cap.segment_args(dir, "8M", fps, Some(3.0), None));
     let mut cmd = Command::new(ff);
     cmd.args(&args);
     no_window(&mut cmd);
@@ -463,15 +483,37 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(cap: &Cap, seconds: f32, fps: u32) -> Result<Recorder, String> {
+    pub fn start(cap: &Cap, seconds: f32, fps: u32, max_height: u32) -> Result<Recorder, String> {
         let secs = seconds.clamp(1.0, 30.0).round().max(1.0) as usize;
         let keep = secs + 2;
         let dir = std::env::temp_dir().join("zzz_prtsc_cache");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| format!("缓存目录不可用: {e}"))?;
-        let bitrate = if fps >= 60 { "12M" } else { "8M" };
+        // 按输出分辨率给码率：720p 不需要 8M，1080p/60 才吃满
+        let bitrate = if max_height == 0 {
+            if fps >= 60 {
+                "12M"
+            } else {
+                "8M"
+            }
+        } else if max_height <= 720 {
+            if fps >= 60 {
+                "8M"
+            } else {
+                "5M"
+            }
+        } else if fps >= 60 {
+            "12M"
+        } else {
+            "8M"
+        };
+        let scale = if max_height == 0 {
+            None
+        } else {
+            Some(max_height)
+        };
         let mut args = vec!["-hide_banner".to_string(), "-loglevel".into(), "error".into()];
-        args.extend(cap.segment_args(&dir, bitrate, fps.max(1), None));
+        args.extend(cap.segment_args(&dir, bitrate, fps.max(1), None, scale));
         let mut cmd = Command::new(&cap.ffmpeg);
         cmd.args(&args);
         no_window(&mut cmd);
@@ -593,8 +635,9 @@ impl Recorder {
         if segs.is_empty() {
             return Err("缓存还没攒够，再等 1~2 秒".into());
         }
-        // 正在写的那一片可能被截断，但拼片后我们只取最后 want 片，末尾截断不影响可用性
-        let take = want.min(segs.len());
+        // 多拿一片再用 -t 截到正好 want 秒：最后一片通常是正在写的半片，
+        // 只拿 want 片会少将近一秒
+        let take = (want + 1).min(segs.len());
         let chosen = &segs[segs.len() - take..];
         let list = self.dir.join("list.txt");
         let mut body = String::new();
@@ -622,6 +665,8 @@ impl Recorder {
             "+faststart",
             "-avoid_negative_ts",
             "make_zero",
+            "-t",
+            &format!("{want}"),
             &out.to_string_lossy(),
         ]);
         no_window(&mut cmd);
