@@ -1,6 +1,6 @@
 [package]
 name = "zzz_prtsc"
-version = "0.2.0"
+version = "2.1.0"
 edition = "2021"
 build = "build.rs"
 
@@ -10,7 +10,7 @@ serde_json = "1"
 libloading = "0.8"
 image = "0.25"
 
-# 前端：Rust 原生 WebView2 + tao 窗口
+# 鍓嶇锛歊ust 鍘熺敓 WebView2 + tao 绐楀彛
 wry = "0.58.2"
 tao = "0.38.0"
 
