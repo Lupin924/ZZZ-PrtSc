@@ -20,6 +20,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_HOOK: u32 = WM_APP + 1;
 const HOTKEY_ID: i32 = 1;
+/// PrintScreen 的虚拟键码：只有它才允许被钩子吞掉 / 独占注册。
+const VK_SNAPSHOT: u32 = 0x2C;
 const DEBOUNCE_MS: u64 = 120;
 const MOD_NOREPEAT: u32 = 0x4000;
 
@@ -73,13 +75,17 @@ unsafe extern "system" fn hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) 
         let up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
         if down || up {
             let k = &*(lparam as *const KBDLLHOOKSTRUCT);
-            let tid = HOOK_TID.load(Ordering::Relaxed);
-            if tid != 0 {
-                PostThreadMessageW(tid, WM_HOOK, k.vkCode as WPARAM, if down { 1 } else { 0 });
-            }
-            // 吞掉 PrintScreen，避免系统自带截图覆盖剪贴板（与 Python 版一致）
-            if k.vkCode == HOOK_VK.load(Ordering::Relaxed) && HOOK_ENABLED.load(Ordering::Relaxed) {
-                return 1;
+            let cur = HOOK_VK.load(Ordering::Relaxed);
+            // 只把当前热键转发给钩子线程：其它按键一个消息都不发，避免高频键位刷屏
+            if k.vkCode == cur {
+                let tid = HOOK_TID.load(Ordering::Relaxed);
+                if tid != 0 {
+                    PostThreadMessageW(tid, WM_HOOK, k.vkCode as WPARAM, if down { 1 } else { 0 });
+                }
+                // 只吞 PrintScreen（避免系统截图抢剪贴板）；换成 F9 等键时绝不吞，游戏照常收到
+                if k.vkCode == VK_SNAPSHOT && HOOK_ENABLED.load(Ordering::Relaxed) {
+                    return 1;
+                }
             }
         }
     }
@@ -133,14 +139,17 @@ fn hook_loop(vk: u32, enabled: bool, tx: Sender<HotkeyEvent>, debounce: Arc<Debo
             break;
         }
         if msg.message == WM_HOOK {
+            // 每轮都读原子量：改热键/开关后立刻生效，不必等线程重启
             let key = msg.wParam as u32;
             let down = msg.lParam == 1;
+            let cur = HOOK_VK.load(Ordering::Relaxed);
+            let on = HOOK_ENABLED.load(Ordering::Relaxed);
             if down {
-                if enabled && key == vk && debounce.try_fire() {
+                if on && key == cur && debounce.try_fire() {
                     let _ = tx.send(HotkeyEvent::Screenshot { source: "hook" });
                     HOOK_LAST_FIRE.store(ms_now(), Ordering::Relaxed);
                 }
-            } else if key == vk {
+            } else if key == cur {
                 POLL_HELD.store(false, Ordering::Relaxed);
             }
         }
@@ -152,6 +161,11 @@ fn hook_loop(vk: u32, enabled: bool, tx: Sender<HotkeyEvent>, debounce: Arc<Debo
 }
 
 fn register_loop(vk: u32, cancel: Arc<AtomicBool>) {
+    // 只有 PrintScreen 才走独占注册：换成 F9 等键时独占会把键从游戏里抢走
+    if vk != VK_SNAPSHOT {
+        crate::log::info(&format!("热键 0x{vk:X} 非 PrintScreen，跳过 RegisterHotKey（钩子+轮询已够）"));
+        return;
+    }
     unsafe {
         let class_name: Vec<u16> = "ZZZ_PrtSc_Hotkey\0".encode_utf16().collect();
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -348,6 +362,8 @@ impl HotkeyManager {
         inner.enabled.store(enabled, Ordering::Relaxed);
         HOOK_VK.store(vk, Ordering::Relaxed);
         HOOK_ENABLED.store(enabled, Ordering::Relaxed);
+        // 用户手动改热键必须立刻生效：绕开看门狗的 5 秒重装冷却
+        *inner.last_restart.lock().unwrap() = Instant::now() - Duration::from_secs(60);
         let old = inner.register.lock().unwrap().take();
         if let Some(h) = old {
             let hwnd = HOTKEY_WINDOW.load(Ordering::SeqCst) as HWND;

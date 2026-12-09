@@ -309,23 +309,33 @@ body.stopped .sdot { background: var(--dim); }
 }
 
 /* 回放缓存条 */
-.cachebar { display: flex; align-items: center; gap: 8px; }
+.cachebar { display: flex; flex-direction: column; gap: 6px; }
 .cachebar[hidden] { display: none; }
-.cachest {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+.cacheline { display: flex; align-items: center; gap: 8px; }
+.cachetext {
   font-size: 11px;
   color: var(--muted);
-  flex: none;
   margin-right: auto;
+  font-variant-numeric: tabular-nums;
 }
-.lp {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.cachefps {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.cachefps[data-low="1"] { color: var(--warn, #ffde00); }
+.cachetrack {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line-2);
+  overflow: hidden;
+}
+.cachefill {
+  height: 100%;
+  width: 0;
   background: var(--accent);
-  animation: pulse 1.4s infinite;
+  transition: width 0.2s;
 }
 .sbtn {
   flex: 1;

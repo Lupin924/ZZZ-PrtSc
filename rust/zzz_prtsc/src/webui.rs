@@ -308,6 +308,9 @@ struct App {
 
     mode: Mode,
     replay_active: bool,
+    /// 回放缓存实测状态：(已缓存毫秒, 目标毫秒, 实测帧率)。
+    /// None = 未缓存或刚归零；target==0 时也表示停止。
+    cache_stat: Option<(u32, u32, f32)>,
     pinned: bool,
     status: String,
     last_shot: String,
@@ -353,7 +356,9 @@ impl App {
                     let _ = self.capture_tx.send(CaptureCommand::SaveReplay);
                     self.status = format!("正在保存回放…（{source}）");
                 } else {
-                    self.status = "回放缓存未开启 · 先点开始缓存".into();
+                    // 触发键/托盘直接按：顺手开始缓存，再按一次即保存最近 N 秒
+                    self.start_replay_cache();
+                    self.status = "缓存已开始 · 再按一次保存最近几秒".into();
                 }
             }
         }
@@ -373,6 +378,7 @@ impl App {
         if !self.replay_active {
             let _ = self.capture_tx.send(CaptureCommand::StartReplay);
             self.replay_active = true;
+            self.cache_stat = None;
             self.status = "回放缓存中…".into();
             self.dirty = true;
         }
@@ -382,6 +388,7 @@ impl App {
         if self.replay_active {
             let _ = self.capture_tx.send(CaptureCommand::StopReplay);
             self.replay_active = false;
+            self.cache_stat = None;
             self.status = "回放缓存已停止".into();
             self.dirty = true;
         }
@@ -396,6 +403,7 @@ impl App {
             let _ = self.capture_tx.send(CaptureCommand::StopReplay);
             self.replay_active = false;
         }
+        self.cache_stat = None;
         self.mode = next;
         // 状态行要短：只报「当前能做什么」，长提示交给 tooltip
         self.status = match next {
@@ -545,6 +553,16 @@ impl App {
                 "replay_folder" => {
                     // 旧配置兼容：忽略（由 save_root 派生）
                 }
+                "replay_max_height" => {
+                    if let Some(x) = v.as_u64() {
+                        s.replay_max_height = match x as u32 {
+                            0 => 0,
+                            h if h <= 600 => 540,
+                            h if h <= 900 => 720,
+                            _ => 1080,
+                        };
+                    }
+                }
                 "minimize_to_tray" => {
                     if let Some(x) = v.as_bool() {
                         s.minimize_to_tray = x;
@@ -624,7 +642,7 @@ impl App {
         let title: Vec<u16> = "选择保存目录\0".encode_utf16().collect();
         let mut display = [0u16; 512];
         let mut bi = BROWSEINFOW {
-            hwnd_owner: unsafe { self.main_window.hwnd() },
+            hwnd_owner: self.main_window.hwnd(),
             pidl_root: std::ptr::null(),
             psz_display_name: display.as_mut_ptr(),
             lpsz_title: title.as_ptr(),
@@ -845,6 +863,17 @@ impl App {
                     self.progress = Some((current, total));
                     self.status = format!("连拍 {current}/{total}");
                 }
+                CaptureEvent::Status(msg) => {
+                    self.status = msg;
+                }
+                CaptureEvent::ReplayState { buffered_ms, target_ms, fps } => {
+                    // target_ms == 0 是「停止/归零」信号，不参与帧率展示
+                    self.cache_stat = if target_ms == 0 {
+                        None
+                    } else {
+                        Some((buffered_ms, target_ms, fps))
+                    };
+                }
                 CaptureEvent::Error(e) => {
                     self.status = format!("错误：{e}");
                     log::error(&e);
@@ -887,9 +916,15 @@ impl App {
             .iter()
             .map(|(n, vk)| json!({ "name": n, "vk": vk }))
             .collect();
+        // 缓存进度：已缓存 / 目标（毫秒）+ 实测帧率；未缓存为 null
+        let cache = match self.cache_stat {
+            Some((buffered, target, fps)) if target > 0 => json!([buffered, target, fps]),
+            _ => Value::Null,
+        };
         json!({
             "running": self.is_active(),
             "replayActive": self.replay_active,
+            "cache": cache,
             "mode": self.mode.as_u8(),
             "status": self.status,
             "lastShot": Self::basename(&self.last_shot),
@@ -910,6 +945,7 @@ impl App {
                 "burst_fps": s.burst_fps,
                 "replay_seconds": s.replay_seconds as f64,
                 "replay_fps": s.replay_fps,
+                "replay_max_height": s.replay_max_height,
                 "minimize_to_tray": s.minimize_to_tray,
                 "auto_start": s.auto_start,
             },
@@ -1071,6 +1107,7 @@ pub fn run() -> Result<(), String> {
         main_webview,
         mode: restore_mode,
         replay_active: false,
+        cache_stat: None,
         pinned: restore_pinned,
         status: "就绪".into(),
         last_shot: String::new(),

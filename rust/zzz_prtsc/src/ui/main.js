@@ -124,12 +124,33 @@
     else prog.hidden = true;
 
     var st = s.settings || {};
+
+    // 回放缓存进度：已缓存 / 目标 秒数 + 实测帧率
+    // 实测帧率低于目标 75% 时变琥珀色，提示降「回放画质」
+    var cache = s.cache;
+    var tgtSec = st.replay_seconds || 6;
+    if (cache && cache[1]) {
+      var bufSec = cache[0] / 1000;
+      var tgt = cache[1] / 1000;
+      var fps = cache[2] || 0;
+      var want = st.replay_fps || 30;
+      $("cacheText").textContent = "缓存 " + bufSec.toFixed(1) + " / " + tgt.toFixed(0) + " s";
+      $("cacheFps").textContent = fps.toFixed(0) + " fps";
+      $("cacheFps").setAttribute("data-low", fps < want * 0.75 ? "1" : "0");
+      $("cacheFill").style.width = Math.min(100, 100 * (cache[0] / cache[1])) + "%";
+    } else {
+      $("cacheText").textContent = "缓存 0.0 / " + tgtSec + " s";
+      $("cacheFps").textContent = "-- fps";
+      $("cacheFps").setAttribute("data-low", "0");
+      $("cacheFill").style.width = "0%";
+    }
     // 保存位置：显示根目录，副行提示自动派生子目录
     var rootText = st.save_root || "";
     $("saveRootText").textContent = rootText || "选择文件夹…";
     $("saveRootText").title = rootText;
     buildHotkeys(s.hotkeys, st.hotkey_vk);
     if (document.activeElement !== $("replay_fps")) $("replay_fps").value = String(st.replay_fps);
+    if (document.activeElement !== $("replay_max_height")) $("replay_max_height").value = String(st.replay_max_height == null ? 720 : st.replay_max_height);
     if ($("auto_start")) $("auto_start").checked = !!st.auto_start;
     Object.keys(SLIDERS).forEach(function (id) {
       var el = $(id); if (!el || document.activeElement === el) return;
@@ -193,6 +214,9 @@
   });
   $("replay_fps").addEventListener("change", function (e) {
     ipc({ t: "set", k: "replay_fps", v: parseInt(e.target.value, 10) });
+  });
+  $("replay_max_height").addEventListener("change", function (e) {
+    ipc({ t: "set", k: "replay_max_height", v: parseInt(e.target.value, 10) });
   });
 
   Object.keys(SLIDERS).forEach(function (id) {

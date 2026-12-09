@@ -232,7 +232,6 @@ impl GamepadManager {
 
                 if want_scan {
                     if det.is_some() {
-                        det = None;
                         if let Ok(mut c) = connected.lock() {
                             *c = false;
                         }

@@ -160,21 +160,43 @@ fn file() -> &'static std::sync::Mutex<Option<std::fs::File>> {
     })
 }
 
-fn stamp() -> String {
-    let now = SystemTime::now()
+/// 本地时间（固定 UTC+8，含毫秒）。文件名/回放时间戳统一用它：
+/// 既避免 UTC 偏移导致文件名时间比实际早 8 小时，也避免同秒截图互相覆盖。
+pub struct Civil {
+    pub y: i64,
+    pub m: i64,
+    pub d: i64,
+    pub hh: i64,
+    pub mm: i64,
+    pub ss: i64,
+    pub ms: u32,
+}
+
+pub fn now_local() -> Civil {
+    let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // 本地时间偏移（东八区）；只用于日志可读性，不依赖 libc/tz crate
-    let local = now + 8 * 3600;
+        .unwrap_or_default();
+    // 本地时间偏移（东八区）；只用于时间显示与文件名，不依赖 libc/tz crate
+    let local = d.as_secs() + 8 * 3600;
     let days = local / 86400;
     let rem = local % 86400;
-    let (y, m, d) = civil_from_days(days as i64);
+    let (y, m, day) = civil_from_days(days as i64);
+    Civil {
+        y,
+        m,
+        d: day,
+        hh: (rem / 3600) as i64,
+        mm: ((rem % 3600) / 60) as i64,
+        ss: (rem % 60) as i64,
+        ms: d.subsec_millis(),
+    }
+}
+
+fn stamp() -> String {
+    let c = now_local();
     format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        c.y, c.m, c.d, c.hh, c.mm, c.ss, c.ms
     )
 }
 

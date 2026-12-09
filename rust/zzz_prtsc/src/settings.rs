@@ -21,6 +21,9 @@ pub struct Settings {
     pub replay_seconds: f32,
     /// 回放帧率
     pub replay_fps: u32,
+    /// 回放缓存画质：缓存帧的最大高度（0 = 原画，否则 540 / 720 / 1080）。
+    /// 抓屏+编码是回放的瓶颈，降低此值能显著提升实际可缓存帧率。
+    pub replay_max_height: u32,
     /// 关闭窗口时最小化到托盘（内部固定 true）
     pub minimize_to_tray: bool,
     /// 截图热键（键盘，固定可选，默认 PrintScreen = 0x2C）
@@ -58,6 +61,7 @@ impl Default for Settings {
             burst_fps: 3,
             replay_seconds: 6.0,
             replay_fps: 30,
+            replay_max_height: 720,
             minimize_to_tray: true,
             hotkey_vk: 0x2C,
             hotkey_enabled: true,
@@ -145,11 +149,16 @@ impl Settings {
                         }
                         // 回放时长 3~15 秒，3 秒一档
                         s.replay_seconds = ((s.replay_seconds.clamp(3.0, 15.0) / 3.0).round() * 3.0).clamp(3.0, 15.0);
-                        // 回放帧率固定 24/30/60 三档
+                        // 回放帧率固定 30/60 两档
                         s.replay_fps = match s.replay_fps {
-                            v if v <= 27 => 24,
                             v if v <= 45 => 30,
                             _ => 60,
+                        };
+                        // 回放画质只允许 原画(0) / 1080 / 720 三档
+                        s.replay_max_height = match s.replay_max_height {
+                            0 => 0,
+                            v if v <= 900 => 720,
+                            _ => 1080,
                         };
                         if s.hotkey_vk == 0 {
                             s.hotkey_vk = d.hotkey_vk;

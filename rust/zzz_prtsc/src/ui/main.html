@@ -47,10 +47,14 @@
         </button>
       </div>
       <div class="cachebar" id="cachebar" hidden>
-        <span class="cachest" title="正在缓存最近画面"><span class="lp"></span></span>
-        <button class="sbtn stop" id="btnStopCache" title="停止缓存">
-          <svg viewBox="0 0 16 16"><rect x="5" y="5" width="6" height="6" rx="1.4"/></svg>
-        </button>
+        <div class="cacheline">
+          <span class="cachetext" id="cacheText">缓存 0.0 / 6 s</span>
+          <span class="cachefps" id="cacheFps" title="实测缓存帧率（低于目标 75% 会变琥珀色）">-- fps</span>
+          <button class="sbtn stop" id="btnStopCache" title="停止缓存">
+            <svg viewBox="0 0 16 16"><rect x="5" y="5" width="6" height="6" rx="1.4"/></svg>
+          </button>
+        </div>
+        <div class="cachetrack"><div class="cachefill" id="cacheFill"></div></div>
       </div>
       <div class="progress" id="progress" hidden><div class="bar" id="bar"></div></div>
     </section>
@@ -105,9 +109,16 @@
       <div class="set-row">
         <label>回放帧率</label>
         <select id="replay_fps">
-          <option value="24">24 fps</option>
           <option value="30">30 fps</option>
           <option value="60">60 fps</option>
+        </select>
+      </div>
+      <div class="set-row">
+        <label>回放画质</label>
+        <select id="replay_max_height" title="缓存帧的分辨率上限：越高越清晰，但抓屏+编码更慢，实际帧率会更低">
+          <option value="0">原画</option>
+          <option value="1080">1080p</option>
+          <option value="720">720p</option>
         </select>
       </div>
       <label class="switch-row" for="auto_start">
