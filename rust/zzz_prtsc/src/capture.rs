@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{GlobalFree, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
     MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
@@ -35,6 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
 /// 回放缓冲内存上限（超出时丢最旧的帧，UI 会显示实际缓存秒数）
 const REPLAY_MEMORY_BUDGET: usize = 256 * 1024 * 1024;
 /// JPEG 质量：回放帧只是中间产物，78 已经看不出损失，再高只会拖慢帧率
@@ -59,11 +61,15 @@ fn primary_monitor_rect() -> RECT {
     let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
     let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
+    let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
+    let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
     }
 }
 
@@ -186,6 +192,15 @@ impl Grabber {
     /// 不用 CAPTUREBLT：它会把整屏合成再做一次拷贝，实测慢 3 倍以上；
     /// 代价是极少数分层窗口（部分覆盖层）可能不被抓进来。
     fn capture(&mut self) -> Result<(), String> {
+        // 屏幕分辨率/位置变化时让上层重建抓屏器（否则 BitBlt 仍会“成功”，但抓到的是错尺寸/裁剪画面）
+        let r = primary_monitor_rect();
+        if r.left != self.left
+            || r.top != self.top
+            || (r.right - r.left) as u32 != self.width
+            || (r.bottom - r.top) as u32 != self.height
+        {
+            return Err("屏幕分辨率变化，重建抓屏器".into());
+        }
         // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
         unsafe {
             let ok = BitBlt(
@@ -348,7 +363,7 @@ pub fn capture_frame() -> Result<Frame, String> {
 }
 
 impl Frame {
-    pub fn rgb_image(&self) -> RgbImage {
+    pub fn rgb_image(&self) -> Result<RgbImage, String> {
         let mut rgb = vec![0u8; self.bgra.len() / 4 * 3];
         for (px, out) in self
             .bgra
@@ -362,11 +377,11 @@ impl Frame {
             out[2] = px[0];
         }
         ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb)
-            .unwrap_or_else(|| ImageBuffer::new(self.width, self.height))
+            .ok_or_else(|| "图像缓冲区尺寸与画布不符".to_string())
     }
 
     pub fn save_png(&self, path: &PathBuf) -> Result<(), String> {
-        self.rgb_image().save(path).map_err(|e| e.to_string())
+        self.rgb_image()?.save(path).map_err(|e| e.to_string())
     }
 }
 
@@ -409,12 +424,16 @@ pub fn set_clipboard(frame: &Frame) -> Result<(), String> {
             return Err("GlobalAlloc 失败".into());
         }
         let ptr = GlobalLock(mem) as *mut u8;
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, size);
-            GlobalUnlock(mem);
+        if ptr.is_null() {
+            GlobalFree(mem);
+            CloseClipboard();
+            return Err("GlobalLock 失败".into());
         }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, size);
+        GlobalUnlock(mem);
         let ok = SetClipboardData(CF_DIB.into(), mem);
         if ok.is_null() {
+            GlobalFree(mem);
             CloseClipboard();
             return Err("SetClipboardData 失败".into());
         }
@@ -1443,6 +1462,7 @@ fn encode_mp4(ff: &Path, mp4: &Path, frames: &[Arc<Vec<u8>>], fps: u32) -> Resul
         if let Err(e) = stdin.write_all(f) {
             drop(stdin);
             let _ = child.wait();
+            let _ = std::fs::remove_file(mp4);
             return Err(format!("写入 ffmpeg 失败: {e}"));
         }
     }
@@ -1451,6 +1471,7 @@ fn encode_mp4(ff: &Path, mp4: &Path, frames: &[Arc<Vec<u8>>], fps: u32) -> Resul
     let err = drain.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         let tail = err.lines().last().unwrap_or("").trim().to_string();
+        let _ = std::fs::remove_file(mp4);
         return Err(format!("ffmpeg 退出码 {:?}: {tail}", status.code()));
     }
     if !mp4.is_file() {

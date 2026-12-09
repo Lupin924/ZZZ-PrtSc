@@ -32,5 +32,6 @@ fn main() {
     if let Err(e) = webui::run() {
         log::error(&format!("启动失败: {e}"));
         eprintln!("启动失败: {e}");
+        std::process::exit(1);
     }
 }

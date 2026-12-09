@@ -620,3 +620,30 @@ input[type="range"]:hover::-webkit-slider-thumb { transform: scale(1.12); }
   background: var(--neg); border-color: var(--neg); color: #fff;
 }
 .cbtn.danger:hover { background: #FF7377; }
+
+
+/* ===== 主界面简易日志（替代托盘气泡通知） ===== */
+.logbox {
+  height: 64px;
+  padding: 6px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  overflow: hidden;
+}
+.loglist {
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.logrow { display: flex; gap: 6px; white-space: nowrap; }
+.logrow.empty { color: var(--dim); }
+.logt { flex: 0 0 auto; color: var(--dim); font-size: 10px; padding-top: 1px; }
+.logm { overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+.loglist::-webkit-scrollbar { width: 4px; }
+.loglist::-webkit-scrollbar-thumb { background: var(--line-3); border-radius: 0; }

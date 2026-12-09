@@ -12,6 +12,12 @@ static LOG_FILE: OnceLock<std::sync::Mutex<Option<std::fs::File>>> = OnceLock::n
 /// 的本地 AppData，再退回环境变量，最后退回 current_dir。
 /// settings.json / 日志 / 默认截图目录都基于它，保证 MSIX 下配置与日志能正常落盘。
 pub fn data_dir() -> PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(resolve_data_dir).clone()
+}
+
+/// 实际解析可写数据目录（结果由 [`data_dir`] 缓存，进程内只探测一次）。
+fn resolve_data_dir() -> PathBuf {
     // MSIX 全信任应用里 SHGetKnownFolderPath 会返回虚拟化路径，
     // 目录能建但不一定能写文件。因此每个候选都做「真写一次」验证。
     if let Some(la) = local_appdata_win32() {
@@ -186,6 +192,14 @@ pub fn pictures_dir() -> PathBuf {
 fn file() -> &'static std::sync::Mutex<Option<std::fs::File>> {
     LOG_FILE.get_or_init(|| {
         let path = data_dir().join("zzz_prtsc.log");
+        // 简单轮转：超过 4MB 就滚到 .1（只保留一份历史），避免日志无限增长
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > 4 * 1024 * 1024 {
+                let bak = path.with_extension("log.1");
+                let _ = std::fs::remove_file(&bak);
+                let _ = std::fs::rename(&path, &bak);
+            }
+        }
         let f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

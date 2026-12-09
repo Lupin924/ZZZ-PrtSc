@@ -12,10 +12,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_HOTKEY,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PeekMessageW,
+    PostMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL,
+    WM_APP, WM_CLOSE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WNDCLASSW,
 };
 
 const WM_HOOK: u32 = WM_APP + 1;
@@ -220,14 +221,18 @@ fn register_loop(vk: u32, cancel: Arc<AtomicBool>) {
             crate::log::info(&format!("RegisterHotKey(0x{vk:X}) 成功"));
         }
 
+        // 用 PeekMessage + 短睡眠轮询：GetMessage 会永久阻塞，导致取消/改键时 join 卡死
         let mut msg: MSG = std::mem::zeroed();
         while !cancel.load(Ordering::Relaxed) {
-            let r = GetMessageW(&mut msg, hwnd, 0, 0);
-            if r <= 0 {
-                break;
+            let mut got = false;
+            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                got = true;
             }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !got {
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         UnregisterHotKey(hwnd, HOTKEY_ID);
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -237,6 +242,11 @@ fn register_loop(vk: u32, cancel: Arc<AtomicBool>) {
 
 fn poll_loop(_vk: u32, cancel: Arc<AtomicBool>, tx: Sender<HotkeyEvent>, debounce: Arc<Debounce>) {
     while !cancel.load(Ordering::Relaxed) {
+        if !HOOK_ENABLED.load(Ordering::Relaxed) {
+            POLL_HELD.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         let vk = HOOK_VK.load(Ordering::Relaxed);
         // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
         let down = unsafe { GetAsyncKeyState(vk as i32) } < 0;
@@ -269,6 +279,8 @@ struct Inner {
     enabled: Arc<AtomicBool>,
     misses: Arc<AtomicU32>,
     last_restart: Mutex<Instant>,
+    /// 串行化重装：看门狗与手动改键可能并发重装钩子，避免留下重复的钩子线程
+    restart_lock: Mutex<()>,
 }
 
 impl Inner {
@@ -278,14 +290,14 @@ impl Inner {
         let db = self.debounce.clone();
         let c = cancel.clone();
         let handle = thread::spawn(move || hook_loop(vk, enabled, tx, db, c));
-        *self.hook.lock().unwrap() = Some(HookSlot { handle, cancel });
-        *self.last_restart.lock().unwrap() = Instant::now();
+        *self.hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(HookSlot { handle, cancel });
+        *self.last_restart.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
     fn spawn_register(self: &Arc<Self>, vk: u32) {
         let cancel = self.cancel.clone();
         let handle = thread::spawn(move || register_loop(vk, cancel));
-        *self.register.lock().unwrap() = Some(handle);
+        *self.register.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     fn spawn_poll(self: &Arc<Self>, vk: u32) {
@@ -293,18 +305,19 @@ impl Inner {
         let tx = self.tx.clone();
         let db = self.debounce.clone();
         let handle = thread::spawn(move || poll_loop(vk, cancel, tx, db));
-        *self.poll.lock().unwrap() = Some(handle);
+        *self.poll.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
     }
 
     fn restart_hook(self: &Arc<Self>) {
+        let _guard = self.restart_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let last = *self.last_restart.lock().unwrap();
+            let last = *self.last_restart.lock().unwrap_or_else(|e| e.into_inner());
             if last.elapsed() < Duration::from_secs(5) {
                 return;
             }
         }
         crate::log::warn("检测到钩子失效，自动重装 WH_KEYBOARD_LL");
-        let old = self.hook.lock().unwrap().take();
+        let old = self.hook.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(slot) = old {
             slot.cancel.store(true, Ordering::Relaxed);
             let tid = HOOK_TID.load(Ordering::SeqCst);
@@ -340,6 +353,7 @@ impl HotkeyManager {
                 enabled: Arc::new(AtomicBool::new(true)),
                 misses: Arc::new(AtomicU32::new(0)),
                 last_restart: Mutex::new(Instant::now()),
+                restart_lock: Mutex::new(()),
             }),
         }
     }
@@ -383,7 +397,7 @@ impl HotkeyManager {
                 }
             }
         });
-        *inner.watchdog.lock().unwrap() = Some(wd);
+        *inner.watchdog.lock().unwrap_or_else(|e| e.into_inner()) = Some(wd);
         crate::log::info(&format!("热键管理器启动 (VK=0x{vk:X}, enabled={enabled})"));
     }
 
@@ -400,15 +414,22 @@ impl HotkeyManager {
         HOOK_VK.store(vk, Ordering::Relaxed);
         HOOK_ENABLED.store(enabled, Ordering::Relaxed);
         // 用户手动改热键必须立刻生效：绕开看门狗的 5 秒重装冷却
-        *inner.last_restart.lock().unwrap() = Instant::now() - Duration::from_secs(60);
-        let old = inner.register.lock().unwrap().take();
+        *inner.last_restart.lock().unwrap_or_else(|e| e.into_inner()) =
+            Instant::now() - Duration::from_secs(60);
+        let old = inner
+            .register
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if let Some(h) = old {
             let hwnd = HOTKEY_WINDOW.load(Ordering::SeqCst) as HWND;
             if hwnd as isize != 0 {
                 // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
                 unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                let _ = h.join();
             }
-            let _ = h.join();
+            // hwnd==0（注册窗口没建起来）时不 join：该线程靠 cancel 轮询自行退出，
+            // 直接 join 会把 UI 主线程卡死
         }
         inner.restart_hook();
         inner.spawn_register(vk);
@@ -427,16 +448,26 @@ impl HotkeyManager {
             // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
-        if let Some(h) = inner.poll.lock().unwrap().take() {
+        if let Some(h) = inner.poll.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
-        if let Some(h) = inner.register.lock().unwrap().take() {
+        if let Some(h) = inner
+            .register
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = h.join();
         }
-        if let Some(h) = inner.watchdog.lock().unwrap().take() {
+        if let Some(h) = inner
+            .watchdog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = h.join();
         }
-        if let Some(s) = inner.hook.lock().unwrap().take() {
+        if let Some(s) = inner.hook.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = s.handle.join();
         }
         crate::log::info("热键管理器已停止");
@@ -460,16 +491,26 @@ impl HotkeyManager {
 
         let deadline = Instant::now() + timeout;
         let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        if let Some(h) = inner.poll.lock().unwrap().take() {
+        if let Some(h) = inner.poll.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handles.push(h);
         }
-        if let Some(h) = inner.register.lock().unwrap().take() {
+        if let Some(h) = inner
+            .register
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             handles.push(h);
         }
-        if let Some(h) = inner.watchdog.lock().unwrap().take() {
+        if let Some(h) = inner
+            .watchdog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             handles.push(h);
         }
-        if let Some(s) = inner.hook.lock().unwrap().take() {
+        if let Some(s) = inner.hook.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handles.push(s.handle);
         }
 

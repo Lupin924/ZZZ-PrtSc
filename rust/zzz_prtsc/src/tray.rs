@@ -274,6 +274,9 @@ fn run_tray(tx: Sender<TrayEvent>, hwnd_tx: Sender<usize>, icon: usize) {
             null_mut(),
         );
         if hwnd.is_null() {
+            if icon != 0 {
+                DestroyIcon(icon as HICON);
+            }
             let _ = hwnd_tx.send(0);
             return;
         }

@@ -258,6 +258,8 @@ struct App {
     cache_enc: Option<String>,
     pinned: bool,
     status: String,
+    /// 主界面「简易日志」区：最近若干条事件（时间 + 文案），替代托盘气泡通知
+    log_lines: Vec<String>,
     last_shot: String,
     /// 识别到的手柄型号（空 = 未检测到）
     pad_name: String,
@@ -284,6 +286,24 @@ impl App {
 
     fn basename(p: &str) -> String {
         p.rsplit(['\\', '/']).next().unwrap_or(p).to_string()
+    }
+
+    /// 往主界面日志区追加一行（时间 + 文案），最多保留 80 条。
+    /// 只进界面，不写文件日志（文件日志仍由各事件自行 log::info，避免重复）。
+    fn add_log(&mut self, msg: impl Into<String>) {
+        let c = crate::log::now_local();
+        self.log_lines.push(format!(
+            "{:02}:{:02}:{:02} {}",
+            c.hh,
+            c.mm,
+            c.ss,
+            msg.into()
+        ));
+        if self.log_lines.len() > 80 {
+            let drop = self.log_lines.len() - 80;
+            self.log_lines.drain(0..drop);
+        }
+        self.dirty = true;
     }
 
     fn trigger(&mut self, source: &str) {
@@ -326,6 +346,7 @@ impl App {
             self.cache_stat = None;
             self.cache_enc = None;
             self.status = "回放缓存中…".into();
+            self.add_log("回放缓存已开始");
             self.dirty = true;
         }
     }
@@ -337,6 +358,7 @@ impl App {
             self.cache_stat = None;
             self.cache_enc = None;
             self.status = "回放缓存已停止".into();
+            self.add_log("回放缓存已停止");
             self.dirty = true;
         }
     }
@@ -359,6 +381,12 @@ impl App {
             Mode::Burst => "就绪".into(),
             Mode::Normal => "就绪".into(),
         };
+        let label = match next {
+            Mode::Replay => "即时回放",
+            Mode::Burst => "连拍",
+            Mode::Normal => "普通截图",
+        };
+        self.add_log(format!("切换到{label}模式"));
         self.dirty = true;
     }
 
@@ -444,6 +472,7 @@ impl App {
 
     fn apply_setting(&mut self, k: &str, v: &Value) {
         let mut hotkey_changed = false;
+        let mut status_msg: Option<String> = None;
         {
             let mut s = match self.settings.write() {
                 Ok(g) => g,
@@ -453,13 +482,24 @@ impl App {
                 "auto_start" => {
                     if let Some(x) = v.as_bool() {
                         s.auto_start = x;
-                        crate::autostart::apply(x);
+                        if !crate::autostart::apply(x) {
+                            status_msg = Some("开机自启设置失败（写注册表被拒）".into());
+                        }
                     }
                 }
                 "save_root" => {
                     if let Some(x) = v.as_str() {
-                        if !x.trim().is_empty() {
-                            s.save_root = x.trim().to_string();
+                        let p = x.trim();
+                        if !p.is_empty() {
+                            match std::fs::create_dir_all(p) {
+                                Ok(_) => {
+                                    s.save_root = p.to_string();
+                                    status_msg = Some(format!("保存位置：{p}"));
+                                }
+                                Err(e) => {
+                                    status_msg = Some(format!("保存位置不可用：{e}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -495,11 +535,8 @@ impl App {
                 }
                 "replay_fps" => {
                     if let Some(x) = v.as_u64() {
-                        s.replay_fps = match x {
-                            0..=27 => 24,
-                            28..=45 => 30,
-                            _ => 60,
-                        };
+                        // 只保留 30 / 60 两档，与界面下拉一致
+                        s.replay_fps = if x <= 45 { 30 } else { 60 };
                     }
                 }
                 "replay_folder" => {
@@ -507,9 +544,9 @@ impl App {
                 }
                 "replay_max_height" => {
                     if let Some(x) = v.as_u64() {
+                        // 只保留 原画(0) / 1080 / 720 三档，与界面下拉一致
                         s.replay_max_height = match x as u32 {
                             0 => 0,
-                            h if h <= 600 => 540,
                             h if h <= 900 => 720,
                             _ => 1080,
                         };
@@ -524,9 +561,14 @@ impl App {
             }
             s.save();
         }
+        if let Some(m) = status_msg {
+            self.status = m.clone();
+            self.add_log(m);
+        }
         if hotkey_changed {
             let vk = self.settings.read().map(|s| s.hotkey_vk).unwrap_or(0x2C);
             self.hotkey.update(vk, true);
+            self.add_log(format!("热键已更新 (VK=0x{vk:02X})"));
         }
         self.dirty = true;
     }
@@ -766,11 +808,13 @@ impl App {
                     // 名字只记日志，界面只显示图标（避免 GBK 设备名乱码）
                     log::info(&format!("手柄已识别: {name}"));
                     self.pad_name = "on".to_string();
+                    self.add_log("手柄已连接");
                     self.dirty = true;
                 }
                 GamepadEvent::Disconnected => {
                     log::info("手柄已断开");
                     self.pad_name.clear();
+                    self.add_log("手柄已断开");
                     self.dirty = true;
                 }
                 GamepadEvent::RescanDone => {
@@ -796,7 +840,7 @@ impl App {
             match e {
                 CaptureEvent::Done { kind, detail } => {
                     let short = Self::basename(&detail);
-                    self.status = match kind {
+                    let msg = match kind {
                         "截图" => {
                             self.last_shot = detail.clone();
                             self.progress = None;
@@ -814,7 +858,9 @@ impl App {
                         }
                         _ => format!("{kind} · {short}"),
                     };
+                    self.status = msg.clone();
                     log::info(&format!("{kind}: {detail}"));
+                    self.add_log(msg);
                 }
                 CaptureEvent::Progress { current, total } => {
                     self.progress = Some((current, total));
@@ -831,8 +877,9 @@ impl App {
                 } => {
                     // target_ms == 0 是「停止/归零」信号：编码器 tick 失败或用户停止时发来，
                     // 此时必须把 replay_active 置回 false，否则 UI 会一直显示「缓存中」
-                    if target_ms == 0 {
+                    if target_ms == 0 && self.replay_active {
                         self.replay_active = false;
+                        self.add_log("回放缓存已停止");
                     }
                     // target_ms == 0 不参与帧率展示
                     self.cache_stat = if target_ms == 0 {
@@ -847,8 +894,10 @@ impl App {
                     };
                 }
                 CaptureEvent::Error(e) => {
-                    self.status = format!("错误：{e}");
+                    let m = format!("错误：{e}");
+                    self.status = m.clone();
                     log::error(&e);
+                    self.add_log(m);
                 }
             }
             self.dirty = true;
@@ -900,6 +949,7 @@ impl App {
             "cacheEnc": self.cache_enc,
             "mode": self.mode.as_u8(),
             "status": self.status,
+            "logs": self.log_lines,
             "lastShot": Self::basename(&self.last_shot),
             "progress": progress,
             "pinned": self.pinned,
@@ -1097,6 +1147,7 @@ pub fn run() -> Result<(), String> {
         cache_enc: None,
         pinned: restore_pinned,
         status: "就绪".into(),
+        log_lines: Vec::new(),
         last_shot: String::new(),
         pad_name: String::new(),
         progress: None,
@@ -1176,7 +1227,8 @@ pub fn run() -> Result<(), String> {
         // 3 秒后直接结束进程，保证「点退出 → 一定退得掉」。
         if let Some(t) = a.quit_at {
             if t.elapsed() > Duration::from_secs(3) {
-                log::warn("退出看门狗触发，强制结束进程");
+                log::warn("退出看门狗触发：先收尾再强制结束进程");
+                a.shutdown();
                 std::process::exit(0);
             }
         }

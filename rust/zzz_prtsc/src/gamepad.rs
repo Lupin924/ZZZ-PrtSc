@@ -234,6 +234,7 @@ impl GamepadManager {
             let mut prev_xinput: u16 = 0;
             let mut prev_joy_buttons: u32 = 0;
             let mut idle_streak: u32 = 0;
+            let mut last_probe = std::time::Instant::now();
 
             while !cancel.load(Ordering::Relaxed) {
                 if !enabled.load(Ordering::Relaxed) {
@@ -243,6 +244,18 @@ impl GamepadManager {
 
                 // 手动检测标志：swap 会清掉，先记下来，后面用它决定是否回 RescanDone
                 let manual = rescan.swap(false, Ordering::Relaxed);
+                // 周期复查：已连接手柄被拔掉时 det 会一直是 Some，原逻辑永远发现不了断连
+                if det.is_some() && last_probe.elapsed() >= Duration::from_secs(2) {
+                    last_probe = std::time::Instant::now();
+                    if detect(&xinput, &winmm).is_none() {
+                        det = None;
+                        if let Ok(mut c) = connected.lock() {
+                            *c = false;
+                        }
+                        let _ = tx.send(GamepadEvent::Disconnected);
+                        crate::log::info("手柄已断开（周期检测）");
+                    }
+                }
                 let want_scan = manual || det.is_none();
 
                 if want_scan {

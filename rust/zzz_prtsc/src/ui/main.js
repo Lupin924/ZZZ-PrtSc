@@ -158,7 +158,39 @@
       var el = $(id); if (!el || document.activeElement === el) return;
       el.value = st[id]; setFill(el); updateLabel(id, el.value);
     });
+    renderLogs(s.logs || []);
     fit();
+  }
+
+  // 简易日志区：只显示最近 6 条，自动滚到底；用 textContent 防止注入。
+  // 行格式固定为 "HH:MM:SS 文案"（由 Rust 端 add_log 生成）。
+  function renderLogs(logs) {
+    var box = $("loglist");
+    if (!box) return;
+    var tail = logs.slice(-6);
+    var sig = tail.join("\n");
+    if (box.__sig === sig) return;
+    box.__sig = sig;
+    box.innerHTML = "";
+    if (!tail.length) {
+      var e = document.createElement("div");
+      e.className = "logrow empty";
+      e.textContent = "暂无事件";
+      box.appendChild(e);
+    } else {
+      tail.forEach(function (line) {
+        var d = document.createElement("div");
+        d.className = "logrow";
+        var m = /^(\d\d:\d\d:\d\d)\s+([\s\S]*)$/.exec(line) || [null, "", line];
+        var t = document.createElement("span");
+        t.className = "logt"; t.textContent = m[1];
+        var x = document.createElement("span");
+        x.className = "logm"; x.textContent = m[2]; x.title = m[2];
+        d.appendChild(t); d.appendChild(x);
+        box.appendChild(d);
+      });
+    }
+    box.scrollTop = box.scrollHeight;
   }
 
   window.__apply = function (s) { try { render(s); } catch (e) {} };
