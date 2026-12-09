@@ -111,7 +111,9 @@ impl Settings {
                 let legacy_raw: Option<serde_json::Value> = serde_json::from_str(text).ok();
                 struct LegacyRoots(Option<String>);
                 impl LegacyRoots {
-                    fn get(&self) -> Option<String> { self.0.clone() }
+                    fn get(&self) -> Option<String> {
+                        self.0.clone()
+                    }
                 }
                 let legacy_roots = {
                     let mut root = None;
@@ -133,6 +135,14 @@ impl Settings {
                     }
                     LegacyRoots(root)
                 };
+                // 注意：struct 带 #[serde(default)]，缺失的 save_root 会被填成默认非空值，
+                // 所以不能用 is_empty() 判断「是不是老配置」，要看原 JSON 里到底有没有这个键。
+                let had_save_root = legacy_raw
+                    .as_ref()
+                    .and_then(|v| v.get("save_root"))
+                    .and_then(|x| x.as_str())
+                    .map(|x| !x.trim().is_empty())
+                    .unwrap_or(false);
                 match serde_json::from_str::<Self>(text) {
                     Ok(mut s) => {
                         let d = Self::default();
@@ -148,7 +158,9 @@ impl Settings {
                             s.replay_seconds = d.replay_seconds;
                         }
                         // 回放时长 3~15 秒，3 秒一档
-                        s.replay_seconds = ((s.replay_seconds.clamp(3.0, 15.0) / 3.0).round() * 3.0).clamp(3.0, 15.0);
+                        s.replay_seconds = ((s.replay_seconds.clamp(3.0, 15.0) / 3.0).round()
+                            * 3.0)
+                            .clamp(3.0, 15.0);
                         // 回放帧率固定 30/60 两档
                         s.replay_fps = match s.replay_fps {
                             v if v <= 45 => 30,
@@ -163,7 +175,7 @@ impl Settings {
                         if s.hotkey_vk == 0 {
                             s.hotkey_vk = d.hotkey_vk;
                         }
-                        if s.save_root.is_empty() {
+                        if !had_save_root {
                             // 旧版配置没有 save_root：从 screenshot_folder / burst_folder 推导根目录
                             let legacy = legacy_roots.get();
                             if let Some(root) = legacy {
@@ -188,11 +200,43 @@ impl Settings {
         let path = Self::path();
         match serde_json::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&path, text) {
+                // 原子写：先写临时文件再改名。否则写到一半崩溃会留下截断的 JSON，
+                // 下次启动解析失败 → 整份配置（目录/热键）被回落成默认值。
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = path.with_extension("json.tmp");
+                let res = std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path));
+                if let Err(e) = res {
+                    let _ = std::fs::remove_file(&tmp);
                     crate::log::warn(&format!("保存配置失败: {e}"));
                 }
             }
             Err(e) => crate::log::warn(&format!("序列化配置失败: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_ui_tiers() {
+        let s = Settings::default();
+        assert_eq!(s.replay_fps, 30);
+        assert_eq!(s.replay_max_height, 720);
+        assert_eq!(s.burst_fps, 3);
+        assert!(s.save_root.contains("Screenshots"));
+        assert!(s.burst_folder().ends_with("Burst"));
+        assert!(s.replay_folder().ends_with("Replay"));
+    }
+
+    #[test]
+    fn serde_roundtrip_preserves_fields() {
+        let s = Settings::default();
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(s, back);
     }
 }

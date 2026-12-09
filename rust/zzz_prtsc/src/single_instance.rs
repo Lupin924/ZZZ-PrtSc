@@ -35,6 +35,7 @@ fn wide(s: &str) -> Vec<u16> {
 /// 返回 false = 已有实例在跑（已把它的窗口拉到前台，调用方应直接退出）
 pub fn acquire(app_title: &str) -> bool {
     let name = wide("Global\\ZZZ-PrtSc-SingleInstance");
+    // SAFETY: CreateMutexW FFI：名称为本地静态字符串，返回句柄由本进程持有
     unsafe {
         let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
         let err = GetLastError();

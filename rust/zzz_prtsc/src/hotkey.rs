@@ -51,7 +51,10 @@ impl Debounce {
             if now.saturating_sub(cur) < DEBOUNCE_MS {
                 return false;
             }
-            match self.last.compare_exchange_weak(cur, now, Ordering::AcqRel, Ordering::Relaxed) {
+            match self
+                .last
+                .compare_exchange_weak(cur, now, Ordering::AcqRel, Ordering::Relaxed)
+            {
                 Ok(_) => return true,
                 Err(v) => cur = v,
             }
@@ -69,6 +72,7 @@ static POLL_HELD: AtomicBool = AtomicBool::new(false);
 static HOTKEY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static HOTKEY_STATE: OnceLock<Mutex<(Sender<HotkeyEvent>, Arc<Debounce>)>> = OnceLock::new();
 
+// SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
 unsafe extern "system" fn hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if ncode >= 0 {
         let down = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
@@ -89,9 +93,15 @@ unsafe extern "system" fn hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
     }
-    CallNextHookEx(HOOK_HANDLE.load(Ordering::Relaxed) as HHOOK, ncode, wparam, lparam)
+    CallNextHookEx(
+        HOOK_HANDLE.load(Ordering::Relaxed) as HHOOK,
+        ncode,
+        wparam,
+        lparam,
+    )
 }
 
+// SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
 unsafe extern "system" fn hotkey_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -116,9 +126,18 @@ unsafe extern "system" fn hotkey_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn hook_loop(vk: u32, enabled: bool, tx: Sender<HotkeyEvent>, debounce: Arc<Debounce>, cancel: Arc<AtomicBool>) {
+fn hook_loop(
+    vk: u32,
+    enabled: bool,
+    tx: Sender<HotkeyEvent>,
+    debounce: Arc<Debounce>,
+    cancel: Arc<AtomicBool>,
+) {
+    // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
     HOOK_TID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
-    let hhook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0) };
+    let hhook =
+        // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0) };
     if hhook.is_null() {
         crate::log::error("安装 WH_KEYBOARD_LL 钩子失败");
         HOOK_TID.store(0, Ordering::SeqCst);
@@ -129,11 +148,13 @@ fn hook_loop(vk: u32, enabled: bool, tx: Sender<HotkeyEvent>, debounce: Arc<Debo
     HOOK_ENABLED.store(enabled, Ordering::Relaxed);
     crate::log::info("键盘钩子已安装");
 
+    // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
         let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if r <= 0 {
             break;
@@ -154,6 +175,7 @@ fn hook_loop(vk: u32, enabled: bool, tx: Sender<HotkeyEvent>, debounce: Arc<Debo
             }
         }
     }
+    // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
     unsafe { UnhookWindowsHookEx(hhook) };
     HOOK_HANDLE.store(0, Ordering::SeqCst);
     HOOK_TID.store(0, Ordering::SeqCst);
@@ -163,9 +185,12 @@ fn hook_loop(vk: u32, enabled: bool, tx: Sender<HotkeyEvent>, debounce: Arc<Debo
 fn register_loop(vk: u32, cancel: Arc<AtomicBool>) {
     // 只有 PrintScreen 才走独占注册：换成 F9 等键时独占会把键从游戏里抢走
     if vk != VK_SNAPSHOT {
-        crate::log::info(&format!("热键 0x{vk:X} 非 PrintScreen，跳过 RegisterHotKey（钩子+轮询已够）"));
+        crate::log::info(&format!(
+            "热键 0x{vk:X} 非 PrintScreen，跳过 RegisterHotKey（钩子+轮询已够）"
+        ));
         return;
     }
+    // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
     unsafe {
         let class_name: Vec<u16> = "ZZZ_PrtSc_Hotkey\0".encode_utf16().collect();
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -213,6 +238,7 @@ fn register_loop(vk: u32, cancel: Arc<AtomicBool>) {
 fn poll_loop(_vk: u32, cancel: Arc<AtomicBool>, tx: Sender<HotkeyEvent>, debounce: Arc<Debounce>) {
     while !cancel.load(Ordering::Relaxed) {
         let vk = HOOK_VK.load(Ordering::Relaxed);
+        // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
         let down = unsafe { GetAsyncKeyState(vk as i32) } < 0;
         if down {
             POLL_LAST_PRESS.store(ms_now(), Ordering::Relaxed);
@@ -283,11 +309,15 @@ impl Inner {
             slot.cancel.store(true, Ordering::Relaxed);
             let tid = HOOK_TID.load(Ordering::SeqCst);
             if tid != 0 {
+                // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
                 unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
             }
             let _ = slot.handle.join();
         }
-        self.spawn_hook(self.vk.load(Ordering::Relaxed), self.enabled.load(Ordering::Relaxed));
+        self.spawn_hook(
+            self.vk.load(Ordering::Relaxed),
+            self.enabled.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -334,11 +364,16 @@ impl HotkeyManager {
                     break;
                 }
                 thread::sleep(Duration::from_secs(2));
-                let dead = inner.hook.lock().map(|g| g.as_ref().map(|s| s.handle.is_finished()).unwrap_or(true)).unwrap_or(true);
+                let dead = inner
+                    .hook
+                    .lock()
+                    .map(|g| g.as_ref().map(|s| s.handle.is_finished()).unwrap_or(true))
+                    .unwrap_or(true);
                 let press = POLL_LAST_PRESS.load(Ordering::Relaxed);
                 let fire = HOOK_LAST_FIRE.load(Ordering::Relaxed);
                 let now = ms_now();
-                let missed = press > 0 && press + 350 < now && press > fire + 350 && now - press < 60_000;
+                let missed =
+                    press > 0 && press + 350 < now && press > fire + 350 && now - press < 60_000;
                 if missed {
                     inner.misses.fetch_add(1, Ordering::Relaxed);
                 }
@@ -355,7 +390,9 @@ impl HotkeyManager {
     /// 运行时更新热键（会重启钩子与 RegisterHotKey 通道）
     pub fn update(&self, vk: u32, enabled: bool) {
         let inner = &self.inner;
-        if inner.vk.load(Ordering::Relaxed) == vk && inner.enabled.load(Ordering::Relaxed) == enabled {
+        if inner.vk.load(Ordering::Relaxed) == vk
+            && inner.enabled.load(Ordering::Relaxed) == enabled
+        {
             return;
         }
         inner.vk.store(vk, Ordering::Relaxed);
@@ -368,6 +405,7 @@ impl HotkeyManager {
         if let Some(h) = old {
             let hwnd = HOTKEY_WINDOW.load(Ordering::SeqCst) as HWND;
             if hwnd as isize != 0 {
+                // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
                 unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
             }
             let _ = h.join();
@@ -381,16 +419,26 @@ impl HotkeyManager {
         inner.cancel.store(true, Ordering::Relaxed);
         let tid = HOOK_TID.load(Ordering::SeqCst);
         if tid != 0 {
+            // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
             unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
         }
         let hwnd = HOTKEY_WINDOW.load(Ordering::SeqCst) as HWND;
         if hwnd as isize != 0 {
+            // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
-        if let Some(h) = inner.poll.lock().unwrap().take() { let _ = h.join(); }
-        if let Some(h) = inner.register.lock().unwrap().take() { let _ = h.join(); }
-        if let Some(h) = inner.watchdog.lock().unwrap().take() { let _ = h.join(); }
-        if let Some(s) = inner.hook.lock().unwrap().take() { let _ = s.handle.join(); }
+        if let Some(h) = inner.poll.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = inner.register.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = inner.watchdog.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(s) = inner.hook.lock().unwrap().take() {
+            let _ = s.handle.join();
+        }
         crate::log::info("热键管理器已停止");
     }
 
@@ -401,19 +449,29 @@ impl HotkeyManager {
         inner.cancel.store(true, Ordering::Relaxed);
         let tid = HOOK_TID.load(Ordering::SeqCst);
         if tid != 0 {
+            // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
             unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
         }
         let hwnd = HOTKEY_WINDOW.load(Ordering::SeqCst) as HWND;
         if hwnd as isize != 0 {
+            // SAFETY: Win32 钩子/消息 FFI：句柄由安装时返回并在本模块内管理，参数为有效窗口/线程 id
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
 
         let deadline = Instant::now() + timeout;
         let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        if let Some(h) = inner.poll.lock().unwrap().take() { handles.push(h); }
-        if let Some(h) = inner.register.lock().unwrap().take() { handles.push(h); }
-        if let Some(h) = inner.watchdog.lock().unwrap().take() { handles.push(h); }
-        if let Some(s) = inner.hook.lock().unwrap().take() { handles.push(s.handle); }
+        if let Some(h) = inner.poll.lock().unwrap().take() {
+            handles.push(h);
+        }
+        if let Some(h) = inner.register.lock().unwrap().take() {
+            handles.push(h);
+        }
+        if let Some(h) = inner.watchdog.lock().unwrap().take() {
+            handles.push(h);
+        }
+        if let Some(s) = inner.hook.lock().unwrap().take() {
+            handles.push(s.handle);
+        }
 
         for h in handles {
             let remain = deadline.saturating_duration_since(Instant::now());

@@ -66,7 +66,10 @@ fn main() {
             Ok(s) if s.success() => {
                 println!("cargo:rustc-link-arg={}", obj.display());
             }
-            Ok(s) => println!("cargo:warning=windres 返回 {}，将使用默认图标", s.code().unwrap_or(-1)),
+            Ok(s) => println!(
+                "cargo:warning=windres 返回 {}，将使用默认图标",
+                s.code().unwrap_or(-1)
+            ),
             Err(e) => println!("cargo:warning=未找到 windres（{e}），将使用默认图标"),
         }
     }

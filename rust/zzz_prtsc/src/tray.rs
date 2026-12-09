@@ -22,9 +22,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TranslateMessage, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +73,7 @@ fn cmd_event(id: u32) -> Option<TrayEvent> {
 
 // 自绘 32x32 圆角图标（绝区零荧光绿 #d8fa00 + 墨黑 Z，与主界面 logo 同色系）
 fn make_hicon() -> HICON {
+    // SAFETY: Shell_NotifyIcon 等 Win32 消息 API：结构体按 ABI 布局构造，句柄有效
     unsafe {
         let w = 32i32;
         let h = 32i32;
@@ -108,10 +109,8 @@ fn make_hicon() -> HICON {
                 let inside = d <= r;
 
                 let mut glyph = false;
-                if fx >= 9.0 && fx <= 23.0 && fy >= 9.0 && fy <= 23.0 {
-                    if (9.0..=12.0).contains(&fy) {
-                        glyph = true;
-                    } else if (20.0..=23.0).contains(&fy) {
+                if (9.0..=23.0).contains(&fx) && (9.0..=23.0).contains(&fy) {
+                    if (9.0..=12.0).contains(&fy) || (20.0..=23.0).contains(&fy) {
                         glyph = true;
                     } else {
                         let xc = 23.0 - (fy - 9.0);
@@ -147,7 +146,7 @@ fn make_hicon() -> HICON {
             }
         }
 
-        let mask_bytes = (((w as usize + 15) / 16) * 2) * h as usize;
+        let mask_bytes = (w as usize).div_ceil(16) * 2 * h as usize;
         let zero = vec![0u8; mask_bytes];
         let mask = CreateBitmap(w, h, 1, 1, zero.as_ptr() as *const c_void);
         let ii = ICONINFO {
@@ -168,6 +167,7 @@ fn make_hicon() -> HICON {
     }
 }
 
+// SAFETY: Shell_NotifyIcon 等 Win32 消息 API：结构体按 ABI 布局构造，句柄有效
 unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
@@ -202,6 +202,7 @@ unsafe fn show_menu(hwnd: HWND) {
     }
 }
 
+// SAFETY: Shell_NotifyIcon 等 Win32 消息 API：结构体按 ABI 布局构造，句柄有效
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -233,6 +234,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn run_tray(tx: Sender<TrayEvent>, hwnd_tx: Sender<usize>, icon: usize) {
+    // SAFETY: Shell_NotifyIcon 等 Win32 消息 API：结构体按 ABI 布局构造，句柄有效
     unsafe {
         let hinst = GetModuleHandleW(null());
         let cls = wide("ZzzTrayWnd");
@@ -339,6 +341,7 @@ impl Drop for TrayManager {
         // 只投递退出消息，不 join —— 消息循环线程自己会 post quit 并清理图标。
         // 退出流程里 join 一个可能卡在 GetMessage 上的线程是「未响应」的经典来源。
         if self.hwnd != 0 {
+            // SAFETY: Shell_NotifyIcon 等 Win32 消息 API：结构体按 ABI 布局构造，句柄有效
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
             }

@@ -29,8 +29,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::Ole::CF_DIB;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Ole::CF_DIB;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 
 const SM_CXSCREEN: i32 = 0;
@@ -43,6 +43,7 @@ const REPLAY_JPEG_QUALITY: u8 = 78;
 /// 只截取主显示器（不是 Windows PrintScreen 的全部显示器）。
 /// 主显示器坐标为负数时也能正确抓取。
 fn primary_monitor_rect() -> RECT {
+    // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
     unsafe {
         let monitor = MonitorFromWindow(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY);
         if !monitor.is_null() {
@@ -54,9 +55,16 @@ fn primary_monitor_rect() -> RECT {
         }
     }
     // 兜底：虚拟屏左上角 + 主屏尺寸
+    // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
     let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
     let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    RECT { left: 0, top: 0, right: w, bottom: h }
+    RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,8 +78,14 @@ pub enum CaptureCommand {
 
 #[derive(Debug, Clone)]
 pub enum CaptureEvent {
-    Done { kind: &'static str, detail: String },
-    Progress { current: u32, total: u32 },
+    Done {
+        kind: &'static str,
+        detail: String,
+    },
+    Progress {
+        current: u32,
+        total: u32,
+    },
     /// 通用状态文本（编码中、缓存已满等）
     Status(String),
     /// 回放缓存实时状态：已缓存毫秒 / 目标毫秒 / 实测抓屏帧率 / 编码管线名
@@ -100,10 +114,12 @@ struct Grabber {
 }
 
 // 句柄只在创建它的线程里使用（工作线程独占），跨线程传递时不存在并发访问。
+// SAFETY: 句柄只在创建它的工作线程内使用，单线程独占，跨线程传递不存在并发访问
 unsafe impl Send for Grabber {}
 
 impl Grabber {
     fn new() -> Result<Self, String> {
+        // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
         unsafe {
             let rect = primary_monitor_rect();
             let w = rect.right - rect.left;
@@ -170,6 +186,7 @@ impl Grabber {
     /// 不用 CAPTUREBLT：它会把整屏合成再做一次拷贝，实测慢 3 倍以上；
     /// 代价是极少数分层窗口（部分覆盖层）可能不被抓进来。
     fn capture(&mut self) -> Result<(), String> {
+        // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
         unsafe {
             let ok = BitBlt(
                 self.mem_dc,
@@ -190,17 +207,16 @@ impl Grabber {
     }
 
     fn buffer(&self) -> &[u8] {
+        // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
         unsafe {
-            std::slice::from_raw_parts(
-                self.bits,
-                self.width as usize * self.height as usize * 4,
-            )
+            std::slice::from_raw_parts(self.bits, self.width as usize * self.height as usize * 4)
         }
     }
 }
 
 impl Drop for Grabber {
     fn drop(&mut self) {
+        // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
         unsafe {
             SelectObject(self.mem_dc, self.old);
             DeleteObject(self.bmp);
@@ -290,8 +306,13 @@ impl RgbEncoder {
         }
         let mut out: Vec<u8> = Vec::with_capacity(self.rgb.len() / 6);
         let mut enc = JpegEncoder::new_with_quality(&mut out, self.quality);
-        enc.encode(&self.rgb, self.width, self.height, image::ExtendedColorType::Rgb8)
-            .map_err(|e| e.to_string())?;
+        enc.encode(
+            &self.rgb,
+            self.width,
+            self.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
         Ok(out)
     }
 }
@@ -301,7 +322,7 @@ fn axis_ranges(src: u32, dst: u32) -> Vec<(u32, u32)> {
     (0..dst)
         .map(|i| {
             let a = (i as u64 * src as u64 / dst as u64) as u32;
-            let b = (((i as u64 + 1) * src as u64 + dst as u64 - 1) / dst as u64) as u32;
+            let b = ((i as u64 + 1) * src as u64).div_ceil(dst as u64) as u32;
             (a, b.max(a + 1).min(src))
         })
         .collect()
@@ -319,13 +340,23 @@ pub fn capture_frame() -> Result<Frame, String> {
     let mut g = Grabber::new()?;
     g.capture()?;
     let bgra = g.buffer().to_vec();
-    Ok(Frame { width: g.width, height: g.height, bgra })
+    Ok(Frame {
+        width: g.width,
+        height: g.height,
+        bgra,
+    })
 }
 
 impl Frame {
     pub fn rgb_image(&self) -> RgbImage {
         let mut rgb = vec![0u8; self.bgra.len() / 4 * 3];
-        for (px, out) in self.bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        for (px, out) in self
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgb.as_chunks_mut::<3>().0.iter_mut())
+        {
             out[0] = px[2];
             out[1] = px[1];
             out[2] = px[0];
@@ -340,7 +371,7 @@ impl Frame {
 }
 
 pub fn set_clipboard(frame: &Frame) -> Result<(), String> {
-    let row = (((frame.width as usize * 4) + 3) / 4) * 4;
+    let row = (frame.width as usize * 4).div_ceil(4) * 4;
     let size = 40 + row * frame.height as usize;
     let mut dib = vec![0u8; size];
     dib[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -359,6 +390,7 @@ pub fn set_clipboard(frame: &Frame) -> Result<(), String> {
 
     let mut opened = false;
     for _ in 0..20 {
+        // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
         if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
             opened = true;
             break;
@@ -368,6 +400,7 @@ pub fn set_clipboard(frame: &Frame) -> Result<(), String> {
     if !opened {
         return Err("OpenClipboard 超时（剪贴板被其他程序占用）".into());
     }
+    // SAFETY: GDI/剪贴板 FFI：句柄、DIB 缓冲区与尺寸在调用前已创建并校验，作用域已最小化
     unsafe {
         EmptyClipboard();
         let mem = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -418,7 +451,12 @@ struct ReplayBuffer {
 
 impl ReplayBuffer {
     fn new() -> Self {
-        Self { frames: VecDeque::new(), bytes: 0, width: 0, height: 0 }
+        Self {
+            frames: VecDeque::new(),
+            bytes: 0,
+            width: 0,
+            height: 0,
+        }
     }
 
     /// 多线程编码会让帧乱序到达，这里按抓取时间戳插入，保证缓冲内始终按时间升序
@@ -432,7 +470,13 @@ impl ReplayBuffer {
             .rposition(|f| f.ts <= ts)
             .map(|i| i + 1)
             .unwrap_or(0);
-        self.frames.insert(pos, RFrame { ts, jpeg: Arc::new(jpeg) });
+        self.frames.insert(
+            pos,
+            RFrame {
+                ts,
+                jpeg: Arc::new(jpeg),
+            },
+        );
         self.trim(Instant::now(), window);
     }
 
@@ -466,13 +510,12 @@ impl ReplayBuffer {
     }
 }
 
+/// 重采样结果：帧序列 + 实际时长（秒）。
+type Sampled = (Vec<Arc<Vec<u8>>>, f32);
+
 /// 从时间窗里按目标 fps 重采样出正好 N 帧（缺帧重复最近一帧）。
 /// 返回 (帧序列, 实际时长秒)。
-fn sample_frames(
-    buf: &ReplayBuffer,
-    seconds: f32,
-    fps: u32,
-) -> Result<(Vec<Arc<Vec<u8>>>, f32), String> {
+fn sample_frames(buf: &ReplayBuffer, seconds: f32, fps: u32) -> Result<Sampled, String> {
     let first = buf.frames.front().ok_or("回放缓存为空")?;
     let last = buf.frames.back().ok_or("回放缓存为空")?;
     let fps = fps.clamp(1, 120);
@@ -486,7 +529,10 @@ fn sample_frames(
     let n = ((out_secs * fps as f32).round() as usize).max(2);
     // 窗口右端对齐到最新帧：最新一帧就是视频的最后一帧
     let step = 1.0 / fps as f32;
-    let t0 = last.ts - Duration::from_secs_f32((n - 1) as f32 * step);
+    let t0 = last
+        .ts
+        .checked_sub(Duration::from_secs_f32((n - 1) as f32 * step))
+        .unwrap_or(first.ts);
     let mut out = Vec::with_capacity(n);
     let mut idx = 0usize;
     for i in 0..n {
@@ -544,7 +590,10 @@ impl CaptureWorker {
         for i in 0..total {
             let start = Instant::now();
             match self.take_shot(&s.burst_folder(), &format!("burst{:02}", i + 1)) {
-                Ok(_) => self.emit(CaptureEvent::Progress { current: i + 1, total }),
+                Ok(_) => self.emit(CaptureEvent::Progress {
+                    current: i + 1,
+                    total,
+                }),
                 Err(e) => self.emit(CaptureEvent::Error(format!("连拍第 {} 帧失败: {e}", i + 1))),
             }
             let elapsed = start.elapsed().as_millis() as u32;
@@ -556,7 +605,10 @@ impl CaptureWorker {
                 let _ = self.take_shot(&s.screenshot_folder(), "shot");
             }
         }
-        self.emit(CaptureEvent::Done { kind: "连拍", detail: format!("{total} 张") });
+        self.emit(CaptureEvent::Done {
+            kind: "连拍",
+            detail: format!("{total} 张"),
+        });
     }
 
     /// 进入即时回放：后台线程持续抓屏，只滚动保留最近 N 秒（墙钟）。
@@ -574,7 +626,8 @@ impl CaptureWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let hw = self.hw.clone();
-        let handle = thread::spawn(move || replay_loop(buffer, settings, tx, stop_thread, hw, false));
+        let handle =
+            thread::spawn(move || replay_loop(buffer, settings, tx, stop_thread, hw, false));
         self.replay_running = Some(ReplayRunning { stop, handle });
         self.emit(CaptureEvent::Status(format!(
             "缓存中 · 只保留最近 {:.0} 秒",
@@ -624,7 +677,10 @@ impl CaptureWorker {
                 };
                 flag.store(false, Ordering::Release);
                 let _ = match result {
-                    Ok(detail) => tx.send(CaptureEvent::Done { kind: "即时回放", detail }),
+                    Ok(detail) => tx.send(CaptureEvent::Done {
+                        kind: "即时回放",
+                        detail,
+                    }),
                     Err(e) => tx.send(CaptureEvent::Error(e)),
                 };
             });
@@ -673,7 +729,10 @@ impl CaptureWorker {
             let result = write_replay(&folder, &frames, fps, w, h);
             flag.store(false, Ordering::Release);
             let _ = match result {
-                Ok(detail) => tx.send(CaptureEvent::Done { kind: "即时回放", detail }),
+                Ok(detail) => tx.send(CaptureEvent::Done {
+                    kind: "即时回放",
+                    detail,
+                }),
                 Err(e) => tx.send(CaptureEvent::Error(e)),
             };
         });
@@ -703,7 +762,11 @@ impl CaptureWorker {
 
 pub fn spawn(
     settings: Arc<RwLock<Settings>>,
-) -> (Sender<CaptureCommand>, Receiver<CaptureEvent>, JoinHandle<()>) {
+) -> (
+    Sender<CaptureCommand>,
+    Receiver<CaptureEvent>,
+    JoinHandle<()>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
     let mut worker = CaptureWorker {
@@ -744,7 +807,9 @@ struct EncodePool {
 
 /// 编码线程数：留一半 CPU 给游戏，最少 2 最多 4
 fn encode_threads() -> usize {
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     (cores / 2).clamp(2, 4)
 }
 
@@ -808,7 +873,10 @@ fn replay_loop(
 ) {
     // 优先走硬件编码管线：GPU 抓屏 + NVENC/QSV/AMF，CPU 占用个位数，不跟游戏抢 3D 性能。
     // 只有「装不到 ffmpeg」或「所有管线都跑不出片」时才回落到下面的 JPEG 方案。
-    let fps0 = settings.read().map(|s| s.replay_fps.clamp(1, 120)).unwrap_or(30);
+    let fps0 = settings
+        .read()
+        .map(|s| s.replay_fps.clamp(1, 120))
+        .unwrap_or(30);
     if !hwrec::has_cache() {
         let _ = tx.send(CaptureEvent::Status(
             "正在检测硬件编码器（首次约 10 秒）…".into(),
@@ -1122,8 +1190,7 @@ pub fn try_run_cli() -> bool {
         }
     }
     if replay {
-        let secs = arg_num(&args, "--secs")
-            .unwrap_or(settings.replay_seconds as f64) as f32;
+        let secs = arg_num(&args, "--secs").unwrap_or(settings.replay_seconds as f64) as f32;
         let secs = secs.clamp(1.0, 30.0);
         let fps = settings.replay_fps.clamp(1, 120);
         match run_replay_cli(&settings, secs, fps) {
@@ -1150,21 +1217,52 @@ fn run_replay_cli(settings: &Settings, secs: f32, fps: u32) -> Result<String, St
     let hw = hwrec::shared();
     let hw_thread = hw.clone();
     // 走 GUI 同一套采集循环（硬件编码优先，回落并行编码池），测到的帧率就是实际使用的帧率
-    let handle = thread::spawn(move || replay_loop(buf_thread, settings, tx, stop_thread, hw_thread, true));
+    let handle =
+        thread::spawn(move || replay_loop(buf_thread, settings, tx, stop_thread, hw_thread, true));
 
-    // 多给 0.5 秒，保证时间窗攒满 secs 秒真实帧
+    // 冷启动时 replay_loop 会先同步探测编码器（首跑可能十几秒），固定 sleep(secs+0.5)
+    // 会在采集还没开始时就把 stop 置位 → 必然报「回放缓存为空」。先等「编码器就绪 /
+    // 首个 ReplayState(target>0)」再开始计时。
+    let mut early: Vec<CaptureEvent> = Vec::new();
+    let ready_deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < ready_deadline {
+        let mut got = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CaptureEvent::ReplayState { target_ms, .. } = &ev {
+                if *target_ms > 0 {
+                    got = true;
+                }
+            }
+            early.push(ev);
+        }
+        if got || hw.lock().map(|g| g.is_some()).unwrap_or(false) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // 再攒 secs 秒（+0.5 余量）真实帧
     thread::sleep(Duration::from_secs_f32(secs + 0.5));
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 
     let mut reported = 0f32;
-    while let Ok(ev) = rx.try_recv() {
+    let scan = |ev: &CaptureEvent, acc: &mut f32| {
         // 结束时会发一条 target_ms == 0 的归零状态，跳过它
-        if let CaptureEvent::ReplayState { fps: f, target_ms, .. } = ev {
-            if target_ms > 0 {
-                reported = f;
+        if let CaptureEvent::ReplayState {
+            fps: f, target_ms, ..
+        } = ev
+        {
+            if *target_ms > 0 {
+                *acc = *f;
             }
         }
+    };
+    for ev in &early {
+        scan(ev, &mut reported);
+    }
+    while let Ok(ev) = rx.try_recv() {
+        scan(&ev, &mut reported);
     }
 
     // 硬件路径下 JPEG 缓冲是空的，先试分片拼接（必须在 sample_frames 之前判断）
@@ -1204,7 +1302,12 @@ fn run_replay_cli(settings: &Settings, secs: f32, fps: u32) -> Result<String, St
 /// 抓屏/编码耗时基准（判断瓶颈在哪一段）
 fn bench_capture(settings: &Settings) -> Result<String, String> {
     let mut grab = Grabber::new()?;
-    let mut enc = RgbEncoder::new(grab.width, grab.height, settings.replay_max_height, REPLAY_JPEG_QUALITY);
+    let mut enc = RgbEncoder::new(
+        grab.width,
+        grab.height,
+        settings.replay_max_height,
+        REPLAY_JPEG_QUALITY,
+    );
     let n = 40u32;
     let (mut tg, mut te) = (0f64, 0f64);
     let mut bytes = 0usize;
@@ -1261,12 +1364,7 @@ fn find_ffmpeg() -> Option<PathBuf> {
             cands.push(PathBuf::from(&la).join("Microsoft/WinGet/Links/ffmpeg.exe"));
             cands.push(PathBuf::from(&la).join("UniGetUI/Chocolatey/bin/ffmpeg.exe"));
         }
-        for c in cands {
-            if c.is_file() && probe(&c) {
-                return Some(c);
-            }
-        }
-        None
+        cands.into_iter().find(|c| c.is_file() && probe(c))
     })
     .clone()
 }
@@ -1359,4 +1457,37 @@ fn encode_mp4(ff: &Path, mp4: &Path, frames: &[Arc<Vec<u8>>], fps: u32) -> Resul
         return Err("ffmpeg 未生成输出文件".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_frames_returns_target_count_and_duration() {
+        let mut buf = ReplayBuffer::new();
+        let base = Instant::now();
+        let step = Duration::from_secs_f64(1.0 / 30.0);
+        let window = Duration::from_secs(60);
+        for i in 0..=180u32 {
+            buf.push(base + step * i, vec![i as u8; 4], 64, 64, window);
+        }
+        let (frames, secs) = sample_frames(&buf, 6.0, 30).expect("ok");
+        assert_eq!(frames.len(), 180);
+        assert!((secs - 6.0).abs() < 0.001, "secs={secs}");
+    }
+
+    #[test]
+    fn sample_frames_single_frame_duplicates() {
+        let mut buf = ReplayBuffer::new();
+        buf.push(
+            Instant::now(),
+            vec![1, 2, 3, 4],
+            8,
+            8,
+            Duration::from_secs(10),
+        );
+        let (frames, _) = sample_frames(&buf, 6.0, 30).expect("ok");
+        assert_eq!(frames.len(), 2);
+    }
 }

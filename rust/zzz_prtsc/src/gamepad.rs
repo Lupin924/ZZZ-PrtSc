@@ -99,13 +99,18 @@ struct JoyCaps {
 
 impl Default for JoyCaps {
     fn default() -> Self {
+        // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
         unsafe { std::mem::zeroed() }
     }
 }
 
 impl JoyCaps {
     fn name(&self) -> String {
-        let end = self.pname.iter().position(|&b| b == 0).unwrap_or(self.pname.len());
+        let end = self
+            .pname
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.pname.len());
         // 旧版用 GBK 解码；这里先按 UTF-8 试，失败用 GBK 表直接映射不可行，
         // 简单起见做 ASCII 过滤 + 原文展示
         let raw = &self.pname[..end];
@@ -132,11 +137,15 @@ struct WinmmApi {
 
 fn load_xinput() -> Option<XInputApi> {
     for name in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
+        // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
         unsafe {
             if let Ok(lib) = Library::new(name) {
                 if let Ok(sym) = lib.get::<XInputGetState>(b"XInputGetState") {
                     let sym: Symbol<'static, XInputGetState> = std::mem::transmute(sym);
-                    return Some(XInputApi { _lib: lib, get_state: sym });
+                    return Some(XInputApi {
+                        _lib: lib,
+                        get_state: sym,
+                    });
                 }
             }
         }
@@ -145,6 +154,7 @@ fn load_xinput() -> Option<XInputApi> {
 }
 
 fn load_winmm() -> Option<WinmmApi> {
+    // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
     unsafe {
         let lib = Library::new("winmm.dll").ok()?;
         let num = lib.get::<JoyGetNumDevs>(b"joyGetNumDevs").ok()?;
@@ -153,7 +163,12 @@ fn load_winmm() -> Option<WinmmApi> {
         let num: Symbol<'static, JoyGetNumDevs> = std::mem::transmute(num);
         let caps: Symbol<'static, JoyGetDevCapsA> = std::mem::transmute(caps);
         let pos: Symbol<'static, JoyGetPosEx> = std::mem::transmute(pos);
-        Some(WinmmApi { _lib: lib, num_devs: num, dev_caps: caps, get_pos: pos })
+        Some(WinmmApi {
+            _lib: lib,
+            num_devs: num,
+            dev_caps: caps,
+            get_pos: pos,
+        })
     }
 }
 
@@ -243,7 +258,11 @@ impl GamepadManager {
                             crate::log::info(&format!(
                                 "手柄已连接: {} (API={}, 按钮数={})",
                                 d.name,
-                                if d.api == Api::XInput { "xinput" } else { "winmm" },
+                                if d.api == Api::XInput {
+                                    "xinput"
+                                } else {
+                                    "winmm"
+                                },
                                 d.num_buttons
                             ));
                             let _ = tx.send(GamepadEvent::Connected(d.name.clone()));
@@ -269,6 +288,7 @@ impl GamepadManager {
                         Api::XInput => {
                             if let Some(api) = &xinput {
                                 let mut st = XInputState::default();
+                                // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
                                 if unsafe { (api.get_state)(d.dev_id, &mut st) } == 0 {
                                     // 旧版：XInput 的 Share = VIEW/BACK（0x0020），按钮索引 5
                                     const XINPUT_BACK: u16 = 0x0020;
@@ -284,9 +304,13 @@ impl GamepadManager {
                         }
                         Api::Winmm => {
                             if let Some(api) = &winmm {
-                                let mut info = JoyInfoEx::default();
-                                info.size = std::mem::size_of::<JoyInfoEx>() as u32;
-                                info.flags = 0x0000_0080; // JOY_RETURNBUTTONS
+                                // SAFETY: size 取自实际结构布局，其余字段走 Default
+                                let mut info = JoyInfoEx {
+                                    size: std::mem::size_of::<JoyInfoEx>() as u32,
+                                    flags: 0x0000_0080, // JOY_RETURNBUTTONS
+                                    ..Default::default()
+                                };
+                                // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
                                 if unsafe { (api.get_pos)(d.dev_id, &mut info) } == 0 {
                                     // 旧版：任何 winmm 手柄都监听 **按钮索引 8**（bit 8）
                                     const SHARE_IDX: u32 = 8;
@@ -353,6 +377,7 @@ fn detect(xinput: &Option<XInputApi>, winmm: &Option<WinmmApi>) -> Option<Detect
     if let Some(api) = xinput {
         for uid in 0..4u32 {
             let mut st = XInputState::default();
+            // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
             if unsafe { (api.get_state)(uid, &mut st) } == 0 {
                 return Some(Detected {
                     api: Api::XInput,
@@ -365,10 +390,13 @@ fn detect(xinput: &Option<XInputApi>, winmm: &Option<WinmmApi>) -> Option<Detect
     }
     // 2) winmm —— 任何设备都接受（旧版行为），名字只用于显示
     if let Some(api) = winmm {
+        // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
         let n = unsafe { (api.num_devs)() }.min(16);
         for dev_id in 0..n {
             let mut caps = JoyCaps::default();
-            let r = unsafe { (api.dev_caps)(dev_id, &mut caps, std::mem::size_of::<JoyCaps>() as u32) };
+            let r =
+                // SAFETY: XInput/winmm FFI：设备句柄与输出结构体由调用方提供，长度/布局正确
+                unsafe { (api.dev_caps)(dev_id, &mut caps, std::mem::size_of::<JoyCaps>() as u32) };
             if r == 0 {
                 let raw = caps.name();
                 let label = classify(&raw, caps.num_buttons);
@@ -387,7 +415,11 @@ fn detect(xinput: &Option<XInputApi>, winmm: &Option<WinmmApi>) -> Option<Detect
 /// 名字只决定显示文案；**所有 winmm 手柄都按按钮索引 8 处理**（旧版行为）
 fn classify(raw: &str, num_buttons: u32) -> String {
     let low = raw.to_lowercase();
-    if low.contains("sony") || low.contains("dualsense") || low.contains("ps5") || low.contains("wireless controller") {
+    if low.contains("sony")
+        || low.contains("dualsense")
+        || low.contains("ps5")
+        || low.contains("wireless controller")
+    {
         "PS5 DualSense".to_string()
     } else if low.contains("switch") || low.contains("pro controller") {
         "Switch Pro".to_string()

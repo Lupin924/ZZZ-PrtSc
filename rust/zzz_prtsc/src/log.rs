@@ -63,25 +63,37 @@ fn verify_writable(dir: &PathBuf) -> bool {
     }
 }
 
-
 /// 通过 COM（SHGetKnownFolderPath）取 %LOCALAPPDATA% 的真实路径。
 #[cfg(target_os = "windows")]
 fn local_appdata_win32() -> Option<PathBuf> {
     #[repr(C)]
-    struct GUID { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
     // FOLDERID_LocalAppData = {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
-    const FOLDERID_LOCALAPPDATA: GUID = GUID {
-        data1: 0xF1B32785, data2: 0x6FBA, data3: 0x4FCF,
+    const FOLDERID_LOCALAPPDATA: Guid = Guid {
+        data1: 0xF1B32785,
+        data2: 0x6FBA,
+        data3: 0x4FCF,
         data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
     };
     #[link(name = "shell32")]
     extern "system" {
         fn SHGetKnownFolderPath(
-            rfid: *const GUID, dwflags: u32, htoken: isize, ppszpath: *mut *mut u16,
+            rfid: *const Guid,
+            dwflags: u32,
+            htoken: isize,
+            ppszpath: *mut *mut u16,
         ) -> i32;
     }
     #[link(name = "ole32")]
-    extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
+    extern "system" {
+        fn CoTaskMemFree(p: *mut std::ffi::c_void);
+    }
+    // SAFETY: 系统时间/文件 FFI：缓冲区与结构体按 ABI 布局，作用域已最小化
     unsafe {
         let mut out: *mut u16 = std::ptr::null_mut();
         let hr = SHGetKnownFolderPath(&FOLDERID_LOCALAPPDATA, 0, 0, &mut out);
@@ -90,36 +102,57 @@ fn local_appdata_win32() -> Option<PathBuf> {
         }
         // 转宽字符串到 String
         let mut len = 0usize;
-        while *out.add(len) != 0 { len += 1; }
+        while *out.add(len) != 0 {
+            len += 1;
+        }
         let slice = std::slice::from_raw_parts(out, len);
         let s = String::from_utf16_lossy(slice);
         CoTaskMemFree(out as *mut std::ffi::c_void);
-        if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn local_appdata_win32() -> Option<PathBuf> { None }
+fn local_appdata_win32() -> Option<PathBuf> {
+    None
+}
 
 /// 取用户「图片」目录（FOLDERID_Pictures）。用于默认截图保存路径，
 /// 与原 Python 版 `Path.home()/Pictures/Screenshots` 保持一致。
 #[cfg(target_os = "windows")]
 pub fn pictures_dir() -> PathBuf {
     #[repr(C)]
-    struct GUID { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
     // FOLDERID_Pictures = {33E28130-4E1E-4676-835A-98395C3BC3BB}
-    const FOLDERID_PICTURES: GUID = GUID {
-        data1: 0x33E28130, data2: 0x4E1E, data3: 0x4676,
+    const FOLDERID_PICTURES: Guid = Guid {
+        data1: 0x33E28130,
+        data2: 0x4E1E,
+        data3: 0x4676,
         data4: [0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB],
     };
     #[link(name = "shell32")]
     extern "system" {
         fn SHGetKnownFolderPath(
-            rfid: *const GUID, dwflags: u32, htoken: isize, ppszpath: *mut *mut u16,
+            rfid: *const Guid,
+            dwflags: u32,
+            htoken: isize,
+            ppszpath: *mut *mut u16,
         ) -> i32;
     }
     #[link(name = "ole32")]
-    extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
+    extern "system" {
+        fn CoTaskMemFree(p: *mut std::ffi::c_void);
+    }
+    // SAFETY: 系统时间/文件 FFI：缓冲区与结构体按 ABI 布局，作用域已最小化
     unsafe {
         let mut out: *mut u16 = std::ptr::null_mut();
         let hr = SHGetKnownFolderPath(&FOLDERID_PICTURES, 0, 0, &mut out);
@@ -129,7 +162,9 @@ pub fn pictures_dir() -> PathBuf {
             return PathBuf::from(home).join("Pictures");
         }
         let mut len = 0usize;
-        while *out.add(len) != 0 { len += 1; }
+        while *out.add(len) != 0 {
+            len += 1;
+        }
         let slice = std::slice::from_raw_parts(out, len);
         let s = String::from_utf16_lossy(slice);
         CoTaskMemFree(out as *mut std::ffi::c_void);
@@ -225,6 +260,12 @@ pub fn log(level: &str, msg: &str) {
     eprintln!("{}", line.trim_end());
 }
 
-pub fn info(msg: &str) { log("INFO", msg); }
-pub fn warn(msg: &str) { log("WARN", msg); }
-pub fn error(msg: &str) { log("ERROR", msg); }
+pub fn info(msg: &str) {
+    log("INFO", msg);
+}
+pub fn warn(msg: &str) {
+    log("WARN", msg);
+}
+pub fn error(msg: &str) {
+    log("ERROR", msg);
+}

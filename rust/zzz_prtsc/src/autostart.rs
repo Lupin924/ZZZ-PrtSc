@@ -45,6 +45,7 @@ pub fn apply(enable: bool) -> bool {
     let name = wide("ZZZ-PrtSc");
     let mut hkey: isize = 0;
     let mut disp: u32 = 0;
+    // SAFETY: Win32 注册表 FFI：句柄与缓冲区在函数内构造并校验
     unsafe {
         let r = RegCreateKeyExW(
             HKEY_CURRENT_USER,

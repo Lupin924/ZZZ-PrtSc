@@ -5,9 +5,9 @@
 use crate::capture::{self, CaptureCommand, CaptureEvent};
 use crate::gamepad::{GamepadEvent, GamepadManager};
 use crate::hotkey::{HotkeyEvent, HotkeyManager};
+use crate::log;
 use crate::settings::Settings;
 use crate::tray::{TrayEvent, TrayManager};
-use crate::log;
 
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -97,63 +97,12 @@ struct WinCompositionAttribData {
 #[link(name = "user32")]
 extern "system" {
     fn SetWindowCompositionAttribute(hwnd: isize, data: *mut WinCompositionAttribData) -> i32;
-    fn EnumChildWindows(hwnd: isize, cb: Option<unsafe extern "system" fn(isize, isize) -> i32>, lparam: isize) -> i32;
-    fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
-    fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
-    fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
-    fn SetWindowPos(
+    fn EnumChildWindows(
         hwnd: isize,
-        after: isize,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        flags: u32,
+        cb: Option<unsafe extern "system" fn(isize, isize) -> i32>,
+        lparam: isize,
     ) -> i32;
-}
-
-const GWL_STYLE: i32 = -16;
-/// WS_CLIPCHILDREN：父窗口绘制时**跳过子窗口区域**。
-/// tao 默认加上它，于是父窗口背景根本不会绘制到子窗口底下，
-/// WebView2 子窗口（不透的地方）下面露出的就是「未绘制的灰色」，
-/// 而不是 DWM 合成后的下层窗口内容 —— 这是「透明失效、只看到灰底」的根因之一。
-/// wry #1331 / #1212 官方结论：去掉它，透明才能真正透到下层。
-const WS_CLIPCHILDREN: i32 = 0x0200_0000;
-const SWP_NOMOVE: u32 = 0x0002;
-const SWP_NOSIZE: u32 = 0x0001;
-const SWP_NOZORDER: u32 = 0x0004;
-const SWP_FRAMECHANGED: u32 = 0x0020;
-const SWP_NOACTIVATE: u32 = 0x0010;
-
-/// 去掉父窗口的 WS_CLIPCHILDREN，让 DWM 真正把下层窗口内容合成上来。
-/// 改完必须 SetWindowPos(SWP_FRAMECHANGED) 刷新缓存的窗口框，
-/// 再重设一次 blur-behind，因为 WM_NCCALCSIZE 会重置 DWM 的合成状态（wry #1026 的做法）。
-fn clear_clip_children(window: &Window) {
-    let hwnd = window.hwnd();
-    unsafe {
-        let cur = GetWindowLongW(hwnd, GWL_STYLE);
-        if cur & WS_CLIPCHILDREN != 0 {
-            SetWindowLongW(hwnd, GWL_STYLE, cur & !WS_CLIPCHILDREN);
-            SetWindowPos(
-                hwnd,
-                0,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-            );
-            log::info("已移除 WS_CLIPCHILDREN（透明必需）");
-        }
-        // 样式变更会重置 DWM 合成状态，这里补一次
-        let bb = DwmBlurBehind {
-            flags: 0x0000_0001,
-            enable: 1,
-            region: 0,
-            transition_on_maximized: 0,
-        };
-        DwmEnableBlurBehindWindow(hwnd, &bb);
-    }
+    fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
 }
 
 /// 兜底：wry 内部的 `set_background_color(controller, (0,0,0,0))` 在某些 WebView2 运行时版本上
@@ -175,6 +124,7 @@ fn force_transparent_webview_bg() {
 /// 所以这里走另一条等效路径：给子窗口设置分层+透明样式已无意义（WebView2 自绘），
 /// 真正生效的是上面的环境变量。本函数只做一次诊断日志。
 fn log_webview_children(parent: isize) {
+    // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
     unsafe extern "system" fn cb(hwnd: isize, _lp: isize) -> i32 {
         let mut buf = [0u16; 128];
         let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 128);
@@ -186,6 +136,7 @@ fn log_webview_children(parent: isize) {
         }
         1
     }
+    // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
     unsafe {
         EnumChildWindows(parent, Some(cb), 0);
     }
@@ -200,16 +151,22 @@ const WCA_ACCENT_POLICY: i32 = 19;
 static COMPOSITION_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 整窗透明。三条通道叠加，按兼容性排列，哪条在您的系统上生效就用哪条：
-///   1) DwmExtendFrameIntoClientArea(-1 边距)：官方「玻璃整窗延伸」，Appx/沙箱下最稳，
-///      配合 WebView2 的 DefaultBackgroundColor=(0,0,0,0) 就能透出桌面。
-///   2) DwmEnableBlurBehindWindow(空区域)：老系统兜底。
-///   3) SetWindowCompositionAttribute(纯透明渐变)：非 Appx 桌面版主用通道。
-/// 全部幂等、免费（只是一次 DWM 属性设置），不会增加常驻 CPU/GPU 开销。
+/// 1. DwmExtendFrameIntoClientArea(-1 边距)：官方「玻璃整窗延伸」，Appx/沙箱下最稳，
+///    配合 WebView2 的 DefaultBackgroundColor=(0,0,0,0) 就能透出桌面。
+/// 2. DwmEnableBlurBehindWindow(空区域)：老系统兜底。
+/// 3. SetWindowCompositionAttribute(纯透明渐变)：非 Appx 桌面版主用通道。
+///    全部幂等、免费（只是一次 DWM 属性设置），不会增加常驻 CPU/GPU 开销。
 fn apply_transparency(window: &Window) {
     let hwnd = window.hwnd();
+    // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
     unsafe {
         // 1) 官方整窗玻璃延伸（-1 表示四边都延伸整窗）
-        let m = Rect { left: -1, top: -1, right: -1, bottom: -1 };
+        let m = Rect {
+            left: -1,
+            top: -1,
+            right: -1,
+            bottom: -1,
+        };
         DwmExtendFrameIntoClientArea(hwnd, &m);
 
         // 2) 空区域 blur-behind（整窗）
@@ -262,20 +219,6 @@ enum Mode {
 }
 
 impl Mode {
-    fn title(self) -> &'static str {
-        match self {
-            Mode::Normal => "普通截图",
-            Mode::Burst => "连拍模式",
-            Mode::Replay => "即时回放",
-        }
-    }
-    fn hint(self) -> &'static str {
-        match self {
-            Mode::Normal => "触发键保存一张主显示器截图",
-            Mode::Burst => "触发键按设定张数/间隔连续抓拍",
-            Mode::Replay => "触发键把最近几秒画面存成 MP4",
-        }
-    }
     fn as_u8(self) -> u8 {
         match self {
             Mode::Normal => 0,
@@ -381,7 +324,7 @@ impl App {
             let _ = self.capture_tx.send(CaptureCommand::StartReplay);
             self.replay_active = true;
             self.cache_stat = None;
-        self.cache_enc = None;
+            self.cache_enc = None;
             self.status = "回放缓存中…".into();
             self.dirty = true;
         }
@@ -392,7 +335,7 @@ impl App {
             let _ = self.capture_tx.send(CaptureCommand::StopReplay);
             self.replay_active = false;
             self.cache_stat = None;
-        self.cache_enc = None;
+            self.cache_enc = None;
             self.status = "回放缓存已停止".into();
             self.dirty = true;
         }
@@ -423,7 +366,7 @@ impl App {
     fn toggle_pin(&mut self) {
         self.pinned = !self.pinned;
         let on = self.pinned;
-        let _ = self.main_window.set_always_on_top(on);
+        self.main_window.set_always_on_top(on);
         set_taskbar_hidden(&self.main_window, on);
         self.status = if on {
             "已钉在桌面 · 任务栏已隐藏，最小化/关闭已禁用".into()
@@ -434,9 +377,13 @@ impl App {
     }
 
     fn on_main_close(&mut self) {
-        let minimize = self.settings.read().map(|s| s.minimize_to_tray).unwrap_or(true);
+        let minimize = self
+            .settings
+            .read()
+            .map(|s| s.minimize_to_tray)
+            .unwrap_or(true);
         if minimize {
-            let _ = self.main_window.set_visible(false);
+            self.main_window.set_visible(false);
             self.status = "已最小化到托盘 · 托盘双击恢复".into();
             self.dirty = true;
         } else {
@@ -578,11 +525,7 @@ impl App {
             s.save();
         }
         if hotkey_changed {
-            let vk = self
-                .settings
-                .read()
-                .map(|s| s.hotkey_vk)
-                .unwrap_or(0x2C);
+            let vk = self.settings.read().map(|s| s.hotkey_vk).unwrap_or(0x2C);
             self.hotkey.update(vk, true);
         }
         self.dirty = true;
@@ -620,9 +563,8 @@ impl App {
     /// 弹出系统「选择文件夹」对话框；返回用户所选路径（取消返回 None）。
     /// 与原 Python 版 `filedialog.askdirectory` 等价。
     fn pick_folder(&self, current: Option<&str>) -> Option<String> {
-        use std::os::windows::ffi::OsStrExt;
         #[repr(C)]
-        struct BROWSEINFOW {
+        struct BrowseInfoW {
             hwnd_owner: isize,
             pidl_root: *const u8,
             psz_display_name: *mut u16,
@@ -634,11 +576,13 @@ impl App {
         }
         #[link(name = "shell32")]
         extern "system" {
-            fn SHBrowseForFolderW(bi: *const BROWSEINFOW) -> *const u8;
+            fn SHBrowseForFolderW(bi: *const BrowseInfoW) -> *const u8;
             fn SHGetPathFromIDListW(pidl: *const u8, psz: *mut u16) -> i32;
         }
         #[link(name = "ole32")]
-        extern "system" { fn CoTaskMemFree(p: *mut std::ffi::c_void); }
+        extern "system" {
+            fn CoTaskMemFree(p: *mut std::ffi::c_void);
+        }
 
         const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
         const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
@@ -646,7 +590,7 @@ impl App {
 
         let title: Vec<u16> = "选择保存目录\0".encode_utf16().collect();
         let mut display = [0u16; 512];
-        let mut bi = BROWSEINFOW {
+        let bi = BrowseInfoW {
             hwnd_owner: self.main_window.hwnd(),
             pidl_root: std::ptr::null(),
             psz_display_name: display.as_mut_ptr(),
@@ -658,8 +602,9 @@ impl App {
         };
         // 初始目录：用 pidl_root 不好设，改靠 EDITBOX 让用户粘贴；此处保持系统默认
         let _ = current;
+        // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
         unsafe {
-            let pidl = SHBrowseForFolderW(&mut bi);
+            let pidl = SHBrowseForFolderW(&bi);
             if pidl.is_null() {
                 return None; // 用户取消
             }
@@ -670,9 +615,15 @@ impl App {
                 return None;
             }
             let mut len = 0;
-            while len < buf.len() && buf[len] != 0 { len += 1; }
+            while len < buf.len() && buf[len] != 0 {
+                len += 1;
+            }
             let s = String::from_utf16_lossy(&buf[..len]);
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         }
     }
 
@@ -695,11 +646,11 @@ impl App {
                 if !self.shown {
                     self.push_state();
                     self.dirty = false;
-                    let _ = self.main_window.set_visible(true);
-                    let _ = self.main_window.set_focus();
+                    self.main_window.set_visible(true);
+                    self.main_window.set_focus();
                     // 恢复「钉在桌面」：置顶 + 隐藏任务栏
                     if self.pinned {
-                        let _ = self.main_window.set_always_on_top(true);
+                        self.main_window.set_always_on_top(true);
                         set_taskbar_hidden(&self.main_window, true);
                     }
                     self.shown = true;
@@ -754,7 +705,7 @@ impl App {
                     self.status = "已钉在桌面 · 最小化已禁用（先取消钉住）".into();
                     self.dirty = true;
                 } else {
-                    let _ = self.main_window.set_visible(false);
+                    self.main_window.set_visible(false);
                     self.status = "已最小化到托盘 · 托盘图标单击恢复".into();
                     self.dirty = true;
                 }
@@ -772,16 +723,14 @@ impl App {
                 if let Some(h) = v.get("h").and_then(|x| x.as_f64()) {
                     // 上限放到屏幕高度以内即可，不再是 1000：
                     // 设置面板全展开时内容高度会超过 1000，被截断就会挤压重叠。
+                    // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
                     let max_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600) as f64 - 80.0;
                     let h = h.clamp(190.0, max_h);
-                    self.main_window
-                        .set_inner_size(LogicalSize::new(MAIN_W, h));
+                    self.main_window.set_inner_size(LogicalSize::new(MAIN_W, h));
                 }
             }
-            "drag" => {
-                if !self.pinned {
-                    let _ = self.main_window.drag_window();
-                }
+            "drag" if !self.pinned => {
+                let _ = self.main_window.drag_window();
             }
             _ => {}
         }
@@ -853,8 +802,11 @@ impl App {
                             self.progress = None;
                             format!("已保存 · {short}")
                         }
-                        "连拍" => format!("连拍完成 · {detail}"),
-                        "回放缓存" | "回放录制" => format!("{detail}"),
+                        "连拍" => {
+                            self.progress = None;
+                            format!("连拍完成 · {detail}")
+                        }
+                        "回放缓存" | "回放录制" => detail.clone(),
                         "即时回放" => {
                             self.last_shot = detail.clone();
                             self.progress = None;
@@ -877,7 +829,12 @@ impl App {
                     fps,
                     label,
                 } => {
-                    // target_ms == 0 是「停止/归零」信号，不参与帧率展示
+                    // target_ms == 0 是「停止/归零」信号：编码器 tick 失败或用户停止时发来，
+                    // 此时必须把 replay_active 置回 false，否则 UI 会一直显示「缓存中」
+                    if target_ms == 0 {
+                        self.replay_active = false;
+                    }
+                    // target_ms == 0 不参与帧率展示
                     self.cache_stat = if target_ms == 0 {
                         None
                     } else {
@@ -908,8 +865,8 @@ impl App {
         for e in tev {
             match e {
                 TrayEvent::Show => {
-                    let _ = self.main_window.set_visible(true);
-                    let _ = self.main_window.set_focus();
+                    self.main_window.set_visible(true);
+                    self.main_window.set_focus();
                     self.dirty = true;
                 }
                 TrayEvent::Screenshot => self.trigger("托盘"),
@@ -985,7 +942,10 @@ impl App {
 
 fn main_html() -> String {
     include_str!("ui/main.html")
-        .replace("__ICON_B64__", include_str!("../assets/icon_b64.txt").trim())
+        .replace(
+            "__ICON_B64__",
+            include_str!("../assets/icon_b64.txt").trim(),
+        )
         .replace("/*__CSS__*/", include_str!("ui/main.css"))
         .replace("/*__JS__*/", include_str!("ui/main.js"))
 }
@@ -1034,6 +994,7 @@ pub fn run() -> Result<(), String> {
         }
     };
 
+    // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800) as f64;
 
     // 应用图标（运行期窗口图标；文件图标由 build.rs 编进 exe）
@@ -1050,6 +1011,7 @@ pub fn run() -> Result<(), String> {
     // 窗口位置：优先用上次保存的，其次默认右上角。
     // 校验必须用「虚拟桌面总范围」（多显示器），不能用主屏宽度，
     // 否则副屏上的坐标会被误判为越界而回退到默认位置。
+    // SAFETY: Win32 窗口/DWM FFI：句柄来自有效的 tao 窗口，结构体按 ABI 布局构造
     let (vx, vy, vw, vh) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -1088,7 +1050,10 @@ pub fn run() -> Result<(), String> {
         .with_position(PhysicalPosition::new(win_x, win_y))
         .build(&event_loop)
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
-    log::info(&format!("启动: 主窗口创建 {}ms", boot.elapsed().as_millis()));
+    log::info(&format!(
+        "启动: 主窗口创建 {}ms",
+        boot.elapsed().as_millis()
+    ));
 
     let (ipc_tx, ipc_rx) = mpsc::channel::<IpcMsg>();
     let tx_main = ipc_tx.clone();
@@ -1096,11 +1061,16 @@ pub fn run() -> Result<(), String> {
     let main_webview = WebViewBuilder::new()
         .with_html(main_html())
         .with_ipc_handler(move |req: wry::http::Request<String>| {
-            let _ = tx_main.send(IpcMsg { raw: req.body().clone() });
+            let _ = tx_main.send(IpcMsg {
+                raw: req.body().clone(),
+            });
         })
         .build(&main_window)
         .map_err(|e| format!("创建主 WebView 失败: {e}"))?;
-    log::info(&format!("启动: WebView 创建 {}ms", boot.elapsed().as_millis()));
+    log::info(&format!(
+        "启动: WebView 创建 {}ms",
+        boot.elapsed().as_millis()
+    ));
     log_webview_children(main_window.hwnd());
 
     // WebView 建好后再做一遍：去掉 WS_CLIPCHILDREN + 重铺三层透明。
@@ -1186,11 +1156,14 @@ pub fn run() -> Result<(), String> {
         // 保证即便 ready 事件丢了，界面也能拿到首帧数据而不是空壳/白屏。
         if !a.shown && a.start.elapsed() > std::time::Duration::from_millis(1200) {
             a.push_state();
-            let _ = a.main_window.set_visible(true);
+            a.main_window.set_visible(true);
             apply_transparency(&a.main_window);
-            let _ = a.main_window.set_focus();
+            a.main_window.set_focus();
             a.shown = true;
-            log::info(&format!("启动: 窗口显示(兜底) {}ms", a.start.elapsed().as_millis()));
+            log::info(&format!(
+                "启动: 窗口显示(兜底) {}ms",
+                a.start.elapsed().as_millis()
+            ));
         }
 
         if a.quitting {

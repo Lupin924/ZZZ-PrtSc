@@ -23,6 +23,58 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 进程级作业对象：把每个 ffmpeg 子进程挂进来，并设置 KILL_ON_JOB_CLOSE。
+/// 这样主进程无论以何种方式退出（正常退出、panic=abort、任务管理器强杀），
+/// Windows 都会在作业句柄关闭时连带杀掉所有 ffmpeg，彻底避免孤儿进程占满 CPU。
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB: OnceLock<isize> = OnceLock::new();
+
+    fn handle() -> isize {
+        *JOB.get_or_init(|| {
+            // SAFETY: 仅创建作业对象并设置限额标志；失败返回 0，后续 adopt 直接跳过。
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return 0;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                h as isize
+            }
+        })
+    }
+
+    /// 把子进程挂到作业对象。失败（例如本进程已在禁止 breakaway 的作业里）则静默忽略，
+    /// 仍由 Drop / taskkill 兜底。
+    pub fn adopt(child: &Child) {
+        let j = handle();
+        if j == 0 {
+            return;
+        }
+        // SAFETY: j 是本进程长期持有的有效作业句柄，child 刚 spawn 出来仍存活。
+        unsafe {
+            let _ = AssignProcessToJobObject(j as HANDLE, child.as_raw_handle() as HANDLE);
+        }
+    }
+}
+
 /// 一条可用的管线：用哪个 ffmpeg、怎么抓屏、怎么编码。
 #[derive(Clone, Debug)]
 pub struct Cap {
@@ -120,11 +172,7 @@ impl Cap {
         a.push("-progress".into());
         a.push("pipe:1".into());
         a.push("-nostats".into());
-        a.push(
-            dir.join("seg_%05d.ts")
-                .to_string_lossy()
-                .into_owned(),
-        );
+        a.push(dir.join("seg_%05d.ts").to_string_lossy().into_owned());
         a
     }
 }
@@ -185,7 +233,10 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
     // Chocolatey/scoop 的 ffmpeg.exe 常常是个 10~400KB 的 shim，它会再拉起真正的 ffmpeg，
     // 结果进程数翻倍、kill 也杀不干净。优先挑体积正常的真身。
     let real = |p: &PathBuf| {
-        p.is_file() && std::fs::metadata(p).map(|m| m.len() > 1_000_000).unwrap_or(false)
+        p.is_file()
+            && std::fs::metadata(p)
+                .map(|m| m.len() > 1_000_000)
+                .unwrap_or(false)
     };
     if let Some(p) = cands.iter().find(|p| real(p)) {
         return Some(p.clone());
@@ -248,10 +299,7 @@ fn candidates(ff: &Path, fps: u32, monitor: u32) -> Vec<Candidate> {
         "-i".to_string(),
         "desktop".to_string(),
     ];
-    let hwdl = vec![
-        "-vf".to_string(),
-        "hwdownload,format=bgra".to_string(),
-    ];
+    let hwdl = vec!["-vf".to_string(), "hwdownload,format=bgra".to_string()];
     let mut out = Vec::new();
     let _ = ff;
     // 1. 独显 NVIDIA：DDA 零拷贝直入 NVENC（4060 这类机器走这条，CPU/GPU 都几乎无感）
@@ -304,7 +352,11 @@ fn try_candidate(ff: &Path, c: &Candidate, dir: &Path, fps: u32) -> Option<f64> 
         encoder: c.encoder.to_string(),
         capture: c.capture.to_string(),
     };
-    let mut args = vec!["-hide_banner".to_string(), "-loglevel".into(), "error".into()];
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
     args.extend(cap.segment_args(dir, "8M", fps, Some(3.0), None));
     let mut cmd = Command::new(ff);
     cmd.args(&args);
@@ -313,23 +365,38 @@ fn try_candidate(ff: &Path, c: &Candidate, dir: &Path, fps: u32) -> Option<f64> 
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    job::adopt(&child);
     // 读 -progress 的 frame= 行，最多看 3 秒；用「实际编出多少帧 / 墙钟秒数」算吞吐。
     // 注意不能用 fps= —— 那是媒体帧率（帧数/媒体时间），编码跟不上时它照样显示 30。
     let mut frames = 0u64;
     let t0 = Instant::now();
+    // 用独立线程读 -progress，主线程带超时等待：ffmpeg 初始化卡住时也不会把 detect 挂死
+    let (txp, rxp) = std::sync::mpsc::channel::<u64>();
     if let Some(out) = child.stdout.take() {
-        let rd = BufReader::new(out);
-        let deadline = t0 + Duration::from_millis(3000);
-        for line in rd.lines() {
-            if Instant::now() > deadline {
-                break;
-            }
-            let Ok(line) = line else { break };
-            if let Some(v) = line.strip_prefix("frame=") {
-                if let Ok(n) = v.trim().parse::<u64>() {
-                    frames = n;
+        thread::spawn(move || {
+            let rd = BufReader::new(out);
+            for line in rd.lines() {
+                let Ok(line) = line else { break };
+                if let Some(v) = line.strip_prefix("frame=") {
+                    if let Ok(n) = v.trim().parse::<u64>() {
+                        if txp.send(n).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
+        });
+    }
+    let deadline = t0 + Duration::from_secs(4);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rxp.recv_timeout(left) {
+            Ok(n) => frames = n,
+            Err(_) => break,
         }
     }
     let wall = t0.elapsed().as_secs_f64().max(0.5);
@@ -369,9 +436,15 @@ pub fn has_cache() -> bool {
 
 /// 清掉缓存分片目录（上次被强杀时来不及自己收拾，避免长期占盘）
 pub fn cleanup_cache_dir() {
-    let dir = std::env::temp_dir().join("zzz_prtsc_cache");
-    if dir.is_dir() {
-        let _ = std::fs::remove_dir_all(&dir);
+    let tmp = std::env::temp_dir();
+    if let Ok(rd) = std::fs::read_dir(&tmp) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let n = name.to_string_lossy();
+            if n.starts_with("zzz_prtsc_cache") || n.starts_with("zzz_prtsc_probe") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
     }
 }
 
@@ -425,6 +498,8 @@ pub fn detect(fps: u32) -> Option<Cap> {
         }
     }
     let dir = std::env::temp_dir().join("zzz_prtsc_probe");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
     // 边探测边打分：优先选能跑满目标帧率的，硬件编码排前面；都跑不满就选实测最快的。
     // 门槛：实测帧率至少要到目标的 60%（否则录出来就是慢动作，不如回落 JPEG）
     let good = (fps as f64) * 0.75;
@@ -435,7 +510,10 @@ pub fn detect(fps: u32) -> Option<Cap> {
             continue;
         };
         if f < floor {
-            crate::log::info(&format!("{} / {} 只有 {f:.1} fps，跳过", c.capture, c.encoder));
+            crate::log::info(&format!(
+                "{} / {} 只有 {f:.1} fps，跳过",
+                c.capture, c.encoder
+            ));
             continue;
         }
         let better = match &best {
@@ -494,7 +572,7 @@ impl Recorder {
     pub fn start(cap: &Cap, seconds: f32, fps: u32, max_height: u32) -> Result<Recorder, String> {
         let secs = seconds.clamp(1.0, 30.0).round().max(1.0) as usize;
         let keep = secs + 2;
-        let dir = std::env::temp_dir().join("zzz_prtsc_cache");
+        let dir = std::env::temp_dir().join(format!("zzz_prtsc_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| format!("缓存目录不可用: {e}"))?;
         // 按输出分辨率给码率：720p 不需要 8M，1080p/60 才吃满
@@ -520,7 +598,11 @@ impl Recorder {
         } else {
             Some(max_height)
         };
-        let mut args = vec!["-hide_banner".to_string(), "-loglevel".into(), "error".into()];
+        let mut args = vec![
+            "-hide_banner".to_string(),
+            "-loglevel".into(),
+            "error".into(),
+        ];
         args.extend(cap.segment_args(&dir, bitrate, fps.max(1), None, scale));
         let mut cmd = Command::new(&cap.ffmpeg);
         cmd.args(&args);
@@ -529,6 +611,8 @@ impl Recorder {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|e| format!("启动编码器失败: {e}"))?;
+        #[cfg(windows)]
+        job::adopt(&child);
         crate::log::info(&format!(
             "回放编码器启动 pid={} dir={}",
             child.id(),
@@ -642,9 +726,11 @@ impl Recorder {
         let want = seconds.clamp(1.0, 30.0).round().max(1.0) as usize;
         // 最新一片还在写，尾部不完整：拼进去会让播放器在结尾报解码错误（花屏/绿块），
         // 所以保存时丢掉正在写的那一片
-        if segs.len() > 1 {
-            segs.pop();
+        // 需要至少 2 片：最新一片还在写，丢掉它后仍要有内容可拼，否则单半片会花屏
+        if segs.len() < 2 {
+            return Err("缓存还没攒够，再等 1~2 秒".into());
         }
+        segs.pop();
         if segs.is_empty() {
             return Err("缓存还没攒够，再等 1~2 秒".into());
         }
@@ -654,7 +740,10 @@ impl Recorder {
         let list = self.dir.join("list.txt");
         let mut body = String::new();
         for p in chosen {
-            body.push_str(&format!("file '{}'\n", p.to_string_lossy().replace('\\', "/")));
+            body.push_str(&format!(
+                "file '{}'\n",
+                p.to_string_lossy().replace('\\', "/")
+            ));
         }
         std::fs::write(&list, body).map_err(|e| format!("写拼接清单失败: {e}"))?;
         let name = format!("replay_{}.mp4", crate::capture::timestamp());
@@ -682,16 +771,50 @@ impl Recorder {
             &out.to_string_lossy(),
         ]);
         no_window(&mut cmd);
-        let st = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("拼接失败: {e}"))?;
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("拼接失败: {e}"))?;
+        #[cfg(windows)]
+        job::adopt(&child);
+        // 拼接也可能卡死（坏分片/磁盘满）：最多等 30 秒，超时硬杀，避免永久占用 shared 锁
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut timed_out = false;
+        let mut ok = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) => {
+                    ok = s.success();
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        hard_kill(&mut child);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+        let mut errbuf = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut se, &mut errbuf);
+        }
         let _ = std::fs::remove_file(&list);
-        if !st.status.success() {
-            let msg = String::from_utf8_lossy(&st.stderr);
-            return Err(format!("拼接失败: {}", msg.trim().lines().last().unwrap_or("未知错误")));
+        if !ok {
+            let _ = std::fs::remove_file(&out); // 失败/超时：不留半截 mp4
+            if timed_out {
+                return Err("拼接超时（30 秒），已放弃".into());
+            }
+            let last = errbuf
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("未知错误")
+                .to_string();
+            return Err(format!("拼接失败: {last}"));
         }
         Ok(out.to_string_lossy().into_owned())
     }
@@ -720,4 +843,73 @@ pub type SharedRecorder = Arc<Mutex<Option<Recorder>>>;
 
 pub fn shared() -> SharedRecorder {
     Arc::new(Mutex::new(None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap(head: Vec<&str>, capture: &str) -> Cap {
+        Cap {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            head: head.into_iter().map(|s| s.to_string()).collect(),
+            label: String::new(),
+            encoder: "h264_nvenc".into(),
+            capture: capture.into(),
+        }
+    }
+
+    #[test]
+    fn segment_args_adds_pix_fmt_and_segments() {
+        let a = cap(vec!["-f", "lavfi", "-i", "testsrc"], "ddagrab").segment_args(
+            Path::new("C:/tmp"),
+            "5M",
+            30,
+            None,
+            None,
+        );
+        assert!(a
+            .windows(2)
+            .any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p"));
+        assert!(a.windows(2).any(|w| w[0] == "-segment_time"));
+        assert!(!a.iter().any(|x| x == "-t"));
+    }
+
+    #[test]
+    fn segment_args_limit_inserts_t_before_last_i() {
+        let a = cap(vec!["-f", "lavfi", "-i", "testsrc"], "ddagrab").segment_args(
+            Path::new("C:/tmp"),
+            "5M",
+            30,
+            Some(3.0),
+            None,
+        );
+        let pos_t = a.iter().position(|x| x == "-t").expect("有 -t");
+        let pos_i = a.iter().rposition(|x| x == "-i").expect("有 -i");
+        assert!(pos_t < pos_i);
+    }
+
+    #[test]
+    fn segment_args_scale_for_gdigrab() {
+        let a = cap(vec!["-f", "gdigrab", "-i", "desktop"], "gdigrab").segment_args(
+            Path::new("C:/tmp"),
+            "5M",
+            30,
+            None,
+            Some(720),
+        );
+        assert!(a.iter().any(|x| x == "scale=-2:720"));
+    }
+
+    #[test]
+    fn segment_args_scale_merges_existing_vf() {
+        let a = cap(
+            vec!["-vf", "hwdownload,format=bgra", "-f", "lavfi", "-i", "x"],
+            "ddagrab",
+        )
+        .segment_args(Path::new("C:/tmp"), "5M", 30, None, Some(1080));
+        assert!(a
+            .iter()
+            .any(|x| x == "hwdownload,format=bgra,scale=-2:1080"));
+    }
 }
