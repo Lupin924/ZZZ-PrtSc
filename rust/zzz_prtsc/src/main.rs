@@ -5,6 +5,7 @@ mod autostart;
 mod capture;
 mod gamepad;
 mod hotkey;
+mod hwrec;
 mod log;
 mod settings;
 mod single_instance;

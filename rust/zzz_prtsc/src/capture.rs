@@ -6,6 +6,7 @@
 //!      所以输出时长 == 设定秒数，播放速度 == 真实速度。抓不到目标帧率时画面会卡顿，
 //!      但绝不会再出现「3 秒设置 → 输出 6 秒内容加速播放」。
 //!   3. 抓屏用复用的 GDI 对象 + 零分配像素转换，编码走 JPEG，尽量把实际帧率拉高。
+use crate::hwrec;
 use crate::settings::Settings;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ImageBuffer, Rgb, RgbImage};
@@ -73,8 +74,13 @@ pub enum CaptureEvent {
     Progress { current: u32, total: u32 },
     /// 通用状态文本（编码中、缓存已满等）
     Status(String),
-    /// 回放缓存实时状态：已缓存毫秒 / 目标毫秒 / 实测抓屏帧率
-    ReplayState { buffered_ms: u32, target_ms: u32, fps: f32 },
+    /// 回放缓存实时状态：已缓存毫秒 / 目标毫秒 / 实测抓屏帧率 / 编码管线名
+    ReplayState {
+        buffered_ms: u32,
+        target_ms: u32,
+        fps: f32,
+        label: String,
+    },
     Error(String),
 }
 
@@ -389,7 +395,7 @@ fn ensure_dir(path: &Path) -> Result<(), String> {
 }
 
 /// 文件名时间戳：本地时间（东八区）+ 毫秒，避免同秒覆盖
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     let c = crate::log::now_local();
     format!(
         "{:04}{:02}{:02}_{:02}{:02}{:02}-{:03}",
@@ -505,6 +511,8 @@ pub struct CaptureWorker {
     replay: Arc<Mutex<ReplayBuffer>>,
     replay_running: Option<ReplayRunning>,
     saving: Arc<AtomicBool>,
+    /// 硬件编码回放器（GPU 抓屏 + NVENC/QSV/AMF），没装 ffmpeg 或管线不可用时为 None
+    hw: hwrec::SharedRecorder,
 }
 
 impl CaptureWorker {
@@ -565,7 +573,8 @@ impl CaptureWorker {
         let tx = self.event_tx.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
-        let handle = thread::spawn(move || replay_loop(buffer, settings, tx, stop_thread));
+        let hw = self.hw.clone();
+        let handle = thread::spawn(move || replay_loop(buffer, settings, tx, stop_thread, hw, false));
         self.replay_running = Some(ReplayRunning { stop, handle });
         self.emit(CaptureEvent::Status(format!(
             "缓存中 · 只保留最近 {:.0} 秒",
@@ -586,6 +595,41 @@ impl CaptureWorker {
             return;
         }
         let s = self.snap();
+        // 硬件编码路径：分片本身就是 H.264，直接无损拼接，不需要重新编码
+        let hw_active = self.hw.lock().map(|g| g.is_some()).unwrap_or(false);
+        if hw_active {
+            self.emit(CaptureEvent::Status(format!(
+                "正在拼接最近 {:.0} 秒",
+                s.replay_seconds
+            )));
+            let tx = self.event_tx.clone();
+            let flag = self.saving.clone();
+            let shared = self.hw.clone();
+            let folder = s.replay_folder();
+            let secs = s.replay_seconds;
+            thread::spawn(move || {
+                let result = {
+                    let mut g = match shared.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            flag.store(false, Ordering::Release);
+                            let _ = tx.send(CaptureEvent::Error("回放缓冲不可用".into()));
+                            return;
+                        }
+                    };
+                    match g.as_mut() {
+                        Some(rec) => rec.save(secs, &PathBuf::from(&folder)),
+                        None => Err("回放缓存为空，请先开始缓存".into()),
+                    }
+                };
+                flag.store(false, Ordering::Release);
+                let _ = match result {
+                    Ok(detail) => tx.send(CaptureEvent::Done { kind: "即时回放", detail }),
+                    Err(e) => tx.send(CaptureEvent::Error(e)),
+                };
+            });
+            return;
+        }
         let fps = s.replay_fps.clamp(1, 120);
         let sampled = {
             let b = match self.replay.lock() {
@@ -669,6 +713,7 @@ pub fn spawn(
         replay: Arc::new(Mutex::new(ReplayBuffer::new())),
         replay_running: None,
         saving: Arc::new(AtomicBool::new(false)),
+        hw: hwrec::shared(),
     };
     let handle = thread::spawn(move || worker.run());
     (cmd_tx, event_rx, handle)
@@ -758,7 +803,28 @@ fn replay_loop(
     settings: Arc<RwLock<Settings>>,
     tx: Sender<CaptureEvent>,
     stop: Arc<AtomicBool>,
+    hw: hwrec::SharedRecorder,
+    keep_on_stop: bool,
 ) {
+    // 优先走硬件编码管线：GPU 抓屏 + NVENC/QSV/AMF，CPU 占用个位数，不跟游戏抢 3D 性能。
+    // 只有「装不到 ffmpeg」或「所有管线都跑不出片」时才回落到下面的 JPEG 方案。
+    let fps0 = settings.read().map(|s| s.replay_fps.clamp(1, 120)).unwrap_or(30);
+    if !hwrec::has_cache() {
+        let _ = tx.send(CaptureEvent::Status(
+            "正在检测硬件编码器（首次约 10 秒）…".into(),
+        ));
+    }
+    if let Some(cap) = hwrec::detect(fps0) {
+        if hw_loop(&cap, &hw, &settings, &tx, &stop, keep_on_stop) {
+            return;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = tx.send(CaptureEvent::Status(
+            "硬件编码不可用，已切换到兼容模式".into(),
+        ));
+    }
     let mut grab = match Grabber::new() {
         Ok(g) => g,
         Err(e) => {
@@ -856,6 +922,7 @@ fn replay_loop(
                 buffered_ms: buffered.as_millis().min(u32::MAX as u128) as u32,
                 target_ms: (secs * 1000.0) as u32,
                 fps: reported_fps,
+                label: String::new(),
             });
         }
         // 目标帧率节奏；抓屏+入队已经超时就立刻下一轮，不额外等待
@@ -865,7 +932,134 @@ fn replay_loop(
             thread::sleep(interval - elapsed);
         }
     }
-    let _ = tx.send(CaptureEvent::ReplayState { buffered_ms: 0, target_ms: 0, fps: 0.0 });
+    let _ = tx.send(CaptureEvent::ReplayState {
+        buffered_ms: 0,
+        target_ms: 0,
+        fps: 0.0,
+        label: String::new(),
+    });
+}
+
+/// 硬件编码回放循环。返回 true 表示已经处理完（用户停止 / 正常退出）；
+/// 返回 false 表示这条路走不通，调用方应回落到 JPEG 方案。
+fn hw_loop(
+    cap: &hwrec::Cap,
+    hw: &hwrec::SharedRecorder,
+    settings: &Arc<RwLock<Settings>>,
+    tx: &Sender<CaptureEvent>,
+    stop: &Arc<AtomicBool>,
+    keep_on_stop: bool,
+) -> bool {
+    let read = || {
+        settings
+            .read()
+            .map(|s| {
+                (
+                    s.replay_fps.clamp(1, 120),
+                    s.replay_seconds.clamp(1.0, 30.0),
+                )
+            })
+            .unwrap_or((30, 6.0))
+    };
+    let (mut fps, mut secs) = read();
+    let rec = match hwrec::Recorder::start(cap, secs, fps) {
+        Ok(r) => r,
+        Err(e) => {
+            hwrec::clear_cache();
+            let _ = tx.send(CaptureEvent::Error(format!("回放启动失败: {e}")));
+            return false;
+        }
+    };
+    let label = rec.label.clone();
+    let _ = tx.send(CaptureEvent::Status(format!("缓存中 · {label}")));
+    if let Ok(mut g) = hw.lock() {
+        *g = Some(rec);
+    }
+    let mut last_report = Instant::now();
+    let mut ok = true;
+
+    while !stop.load(Ordering::Relaxed) {
+        let (cur_fps, cur_secs) = read();
+        // 帧率/时长变了：换一段新的分片序列（旧缓冲的时长口径已经不对了）
+        if cur_fps != fps || (cur_secs - secs).abs() > 0.01 {
+            fps = cur_fps;
+            secs = cur_secs;
+            if let Ok(mut g) = hw.lock() {
+                *g = None;
+            }
+            match hwrec::Recorder::start(cap, secs, fps) {
+                Ok(r) => {
+                    if let Ok(mut g) = hw.lock() {
+                        *g = Some(r);
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(CaptureEvent::Error(format!("回放重启失败: {e}")));
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // 环形缓冲维护 + 编码器存活检查
+        {
+            let mut g = match hw.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            };
+            if let Some(r) = g.as_mut() {
+                if !r.tick() {
+                    g.take();
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            hwrec::clear_cache();
+            break;
+        }
+        if last_report.elapsed() >= Duration::from_millis(400) {
+            last_report = Instant::now();
+            let (buffered_ms, fps_now) = {
+                let g = match hw.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                };
+                match g.as_ref() {
+                    Some(r) => (
+                        r.buffered(secs).as_millis().min(u32::MAX as u128) as u32,
+                        r.fps(),
+                    ),
+                    None => (0, 0.0),
+                }
+            };
+            let _ = tx.send(CaptureEvent::ReplayState {
+                buffered_ms,
+                target_ms: (secs * 1000.0) as u32,
+                fps: fps_now,
+                label: label.clone(),
+            });
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    // keep_on_stop：调用方还要用这段缓存去落盘（CLI 测速），先别把编码器关了
+    if !keep_on_stop {
+        if let Ok(mut g) = hw.lock() {
+            *g = None;
+        }
+    }
+    let _ = tx.send(CaptureEvent::ReplayState {
+        buffered_ms: 0,
+        target_ms: 0,
+        fps: 0.0,
+        label: String::new(),
+    });
+    ok
 }
 
 /// 轻量命令行模式：带截图类参数时不打开 GUI，直接执行并退出，便于脚本调用与自动化自检。
@@ -951,8 +1145,10 @@ fn run_replay_cli(settings: &Settings, secs: f32, fps: u32) -> Result<String, St
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let buf_thread = buffer.clone();
-    // 走 GUI 同一套采集循环（含并行编码池），测到的帧率就是实际使用的帧率
-    let handle = thread::spawn(move || replay_loop(buf_thread, settings, tx, stop_thread));
+    let hw = hwrec::shared();
+    let hw_thread = hw.clone();
+    // 走 GUI 同一套采集循环（硬件编码优先，回落并行编码池），测到的帧率就是实际使用的帧率
+    let handle = thread::spawn(move || replay_loop(buf_thread, settings, tx, stop_thread, hw_thread, true));
 
     // 多给 0.5 秒，保证时间窗攒满 secs 秒真实帧
     thread::sleep(Duration::from_secs_f32(secs + 0.5));
@@ -967,6 +1163,26 @@ fn run_replay_cli(settings: &Settings, secs: f32, fps: u32) -> Result<String, St
                 reported = f;
             }
         }
+    }
+
+    // 硬件路径下 JPEG 缓冲是空的，先试分片拼接（必须在 sample_frames 之前判断）
+    let hw_path = hw.lock().ok().and_then(|mut g| {
+        g.as_mut().map(|r| {
+            let label = r.label.clone();
+            (r.save(secs, &PathBuf::from(&folder)), label)
+        })
+    });
+    if let Some((res, label)) = hw_path {
+        // 保存完就把编码器关掉（CLI 一次性的）
+        if let Ok(mut g) = hw.lock() {
+            g.take();
+        }
+        return match res {
+            Ok(detail) => Ok(format!(
+                "REPLAY-HW encoder={label} reported_fps={reported:.1} target_fps={fps} secs={secs} -> {detail}"
+            )),
+            Err(e) => Err(e),
+        };
     }
 
     let b = buffer.lock().map_err(|_| "回放缓冲不可用".to_string())?;

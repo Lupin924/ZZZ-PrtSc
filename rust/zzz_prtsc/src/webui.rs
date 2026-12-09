@@ -311,6 +311,8 @@ struct App {
     /// 回放缓存实测状态：(已缓存毫秒, 目标毫秒, 实测帧率)。
     /// None = 未缓存或刚归零；target==0 时也表示停止。
     cache_stat: Option<(u32, u32, f32)>,
+    /// 当前回放用的编码管线（NVENC / QSV / x264…），兼容模式为 None
+    cache_enc: Option<String>,
     pinned: bool,
     status: String,
     last_shot: String,
@@ -379,6 +381,7 @@ impl App {
             let _ = self.capture_tx.send(CaptureCommand::StartReplay);
             self.replay_active = true;
             self.cache_stat = None;
+        self.cache_enc = None;
             self.status = "回放缓存中…".into();
             self.dirty = true;
         }
@@ -389,6 +392,7 @@ impl App {
             let _ = self.capture_tx.send(CaptureCommand::StopReplay);
             self.replay_active = false;
             self.cache_stat = None;
+        self.cache_enc = None;
             self.status = "回放缓存已停止".into();
             self.dirty = true;
         }
@@ -404,6 +408,7 @@ impl App {
             self.replay_active = false;
         }
         self.cache_stat = None;
+        self.cache_enc = None;
         self.mode = next;
         // 状态行要短：只报「当前能做什么」，长提示交给 tooltip
         self.status = match next {
@@ -866,12 +871,22 @@ impl App {
                 CaptureEvent::Status(msg) => {
                     self.status = msg;
                 }
-                CaptureEvent::ReplayState { buffered_ms, target_ms, fps } => {
+                CaptureEvent::ReplayState {
+                    buffered_ms,
+                    target_ms,
+                    fps,
+                    label,
+                } => {
                     // target_ms == 0 是「停止/归零」信号，不参与帧率展示
                     self.cache_stat = if target_ms == 0 {
                         None
                     } else {
                         Some((buffered_ms, target_ms, fps))
+                    };
+                    self.cache_enc = if target_ms == 0 || label.is_empty() {
+                        None
+                    } else {
+                        Some(label)
                     };
                 }
                 CaptureEvent::Error(e) => {
@@ -925,6 +940,7 @@ impl App {
             "running": self.is_active(),
             "replayActive": self.replay_active,
             "cache": cache,
+            "cacheEnc": self.cache_enc,
             "mode": self.mode.as_u8(),
             "status": self.status,
             "lastShot": Self::basename(&self.last_shot),
@@ -1108,6 +1124,7 @@ pub fn run() -> Result<(), String> {
         mode: restore_mode,
         replay_active: false,
         cache_stat: None,
+        cache_enc: None,
         pinned: restore_pinned,
         status: "就绪".into(),
         last_shot: String::new(),

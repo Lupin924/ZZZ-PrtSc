@@ -137,6 +137,8 @@
       $("cacheText").textContent = "缓存 " + bufSec.toFixed(1) + " / " + tgt.toFixed(0) + " s";
       $("cacheFps").textContent = fps.toFixed(0) + " fps";
       $("cacheFps").setAttribute("data-low", fps < want * 0.75 ? "1" : "0");
+      $("cacheFps").title = (s.cacheEnc ? s.cacheEnc + " · " : "") + "实测 " + fps.toFixed(1) + " fps（目标 " + want + "）";
+      $("cacheText").title = s.cacheEnc ? "编码管线：" + s.cacheEnc : "";
       $("cacheFill").style.width = Math.min(100, 100 * (cache[0] / cache[1])) + "%";
     } else {
       $("cacheText").textContent = "缓存 0.0 / " + tgtSec + " s";
