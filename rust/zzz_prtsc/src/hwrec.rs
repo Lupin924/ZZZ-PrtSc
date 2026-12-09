@@ -101,10 +101,10 @@ impl Cap {
                 }
             }
         }
-        if self.encoder != "libx264" {
-            a.push("-pix_fmt".into());
-            a.push("yuv420p".into());
-        }
+        // 必须统一成 yuv420p：ddagrab 出来的是 bgra，libx264 会自作主张编成
+        // High 4:4:4 Predictive，Windows 自带播放器/电视机解码不了（报“出现问题”）
+        a.push("-pix_fmt".into());
+        a.push("yuv420p".into());
         a.push("-g".into());
         a.push(gop.to_string());
         a.push("-sc_threshold".into());
@@ -638,13 +638,17 @@ impl Recorder {
 
     /// 保存最近 N 秒：把最后 N 片 ts 无损拼成 mp4
     pub fn save(&mut self, seconds: f32, dest: &Path) -> Result<String, String> {
-        let segs = self.segments();
+        let mut segs = self.segments();
         let want = seconds.clamp(1.0, 30.0).round().max(1.0) as usize;
+        // 最新一片还在写，尾部不完整：拼进去会让播放器在结尾报解码错误（花屏/绿块），
+        // 所以保存时丢掉正在写的那一片
+        if segs.len() > 1 {
+            segs.pop();
+        }
         if segs.is_empty() {
             return Err("缓存还没攒够，再等 1~2 秒".into());
         }
-        // 多拿一片再用 -t 截到正好 want 秒：最后一片通常是正在写的半片，
-        // 只拿 want 片会少将近一秒
+        // 多取一片再用 -t 截到正好 want 秒（分片边界和秒数不完全对齐，少取会短一秒）
         let take = (want + 1).min(segs.len());
         let chosen = &segs[segs.len() - take..];
         let list = self.dir.join("list.txt");
